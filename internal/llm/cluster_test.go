@@ -108,3 +108,33 @@ func TestBuildClusterSummary5000FilesSpeedAndDeterminism(t *testing.T) {
 		t.Fatalf("expected <= %d stratified samples, got %d", MaxStage1SampleFiles, len(sample))
 	}
 }
+
+func TestKoreanScreenshotsAMPMAndCopySuffixesAndCohesionSort(t *testing.T) {
+	t2026 := time.Date(2026, 3, 14, 10, 0, 0, 0, time.UTC)
+	entries := []scanner.FileEntry{
+		// 2 오전 + 2 오후 Korean macOS screenshots -> must merge into 1 cluster of 4!
+		{RelPath: "스크린샷 2026-03-14 오전 9.15.30.png", Name: "스크린샷 2026-03-14 오전 9.15.30.png", Ext: ".png", ModTime: t2026},
+		{RelPath: "스크린샷 2026-03-14 오전 11.20.01.png", Name: "스크린샷 2026-03-14 오전 11.20.01.png", Ext: ".png", ModTime: t2026},
+		{RelPath: "스크린샷 2026-03-14 오후 2.15.30.png", Name: "스크린샷 2026-03-14 오후 2.15.30.png", Ext: ".png", ModTime: t2026},
+		{RelPath: "스크린샷 2026-03-14 오후 6.45.12 (1).png", Name: "스크린샷 2026-03-14 오후 6.45.12 (1).png", Ext: ".png", ModTime: t2026},
+		// Related project files across extensions -> cohesion sort should place adjacent
+		{RelPath: "zeta_misc.txt", Name: "zeta_misc.txt", Ext: ".txt", ModTime: t2026},
+		{RelPath: "acme_wireframe.fig", Name: "acme_wireframe.fig", Ext: ".fig", ModTime: t2026},
+		{RelPath: "alpha_unrelated.pdf", Name: "alpha_unrelated.pdf", Ext: ".pdf", ModTime: t2026},
+		{RelPath: "acme_spec.docx", Name: "acme_spec.docx", Ext: ".docx", ModTime: t2026},
+	}
+
+	scan := &scanner.ScanResult{Root: "/tmp/ko", Entries: entries}
+	sum := BuildClusterSummary(scan)
+	if len(sum.Clusters) != 1 || sum.Clusters[0].Count != 4 {
+		t.Fatalf("expected Korean AM/PM + copy suffix screenshots to form 1 cluster of 4, got %+v", sum.Clusters)
+	}
+
+	ordered := SortUniqueIndicesForCohesion(scan, sum.UniqueIndices)
+	// acme_spec.docx and acme_wireframe.fig share topic token "acme" so they must be adjacent at the front!
+	firstTwo := []string{entries[ordered[0]].RelPath, entries[ordered[1]].RelPath}
+	if !((firstTwo[0] == "acme_spec.docx" && firstTwo[1] == "acme_wireframe.fig") ||
+		(firstTwo[0] == "acme_wireframe.fig" && firstTwo[1] == "acme_spec.docx")) {
+		t.Fatalf("expected acme siblings adjacent via cohesion sort, got %v", firstTwo)
+	}
+}

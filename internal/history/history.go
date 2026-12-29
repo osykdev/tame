@@ -1,6 +1,7 @@
 package history
 
 import (
+	"bufio"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -88,6 +89,89 @@ func (s *Store) filePath(id string) string {
 	return filepath.Join(s.dir, id+".json")
 }
 
+func (s *Store) walPath(id string) string {
+	return filepath.Join(s.dir, id+".wal.jsonl")
+}
+
+type walRecord struct {
+	Type string        `json:"t"` // "move" or "dir"
+	Move *RecordedMove `json:"m,omitempty"`
+	Dir  string        `json:"d,omitempty"`
+}
+
+// WALWriter appends individual moves and created directories in O(1) time per file
+// while preserving crash-safe rollback recovery via Store.Load.
+type WALWriter struct {
+	store *Store
+	id    string
+	file  *os.File
+}
+
+// OpenWAL writes the initial transaction header and opens an append-only WAL sidecar.
+func (s *Store) OpenWAL(tx *Transaction) (*WALWriter, error) {
+	if err := s.Save(tx); err != nil {
+		return nil, err
+	}
+	f, err := os.OpenFile(s.walPath(tx.ID), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return nil, fmt.Errorf("open transaction wal: %w", err)
+	}
+	return &WALWriter{store: s, id: tx.ID, file: f}, nil
+}
+
+// AppendMove appends a single completed move record in O(1) time.
+func (w *WALWriter) AppendMove(mv RecordedMove) error {
+	if w == nil || w.file == nil {
+		return errors.New("wal writer is closed")
+	}
+	line, err := json.Marshal(walRecord{Type: "move", Move: &mv})
+	if err != nil {
+		return err
+	}
+	line = append(line, '\n')
+	_, err = w.file.Write(line)
+	return err
+}
+
+// AppendDir appends a newly created directory path in O(1) time.
+func (w *WALWriter) AppendDir(dir string) error {
+	if w == nil || w.file == nil {
+		return errors.New("wal writer is closed")
+	}
+	line, err := json.Marshal(walRecord{Type: "dir", Dir: dir})
+	if err != nil {
+		return err
+	}
+	line = append(line, '\n')
+	_, err = w.file.Write(line)
+	return err
+}
+
+// Commit flushes and closes the WAL, writes the consolidated atomic JSON journal,
+// and removes the WAL sidecar file.
+func (w *WALWriter) Commit(tx *Transaction) error {
+	if w != nil && w.file != nil {
+		_ = w.file.Sync()
+		_ = w.file.Close()
+		w.file = nil
+	}
+	if err := w.store.Save(tx); err != nil {
+		return err
+	}
+	_ = os.Remove(w.store.walPath(tx.ID))
+	return nil
+}
+
+// Close closes the underlying WAL file without deleting it (leaving crash recovery intact).
+func (w *WALWriter) Close() error {
+	if w == nil || w.file == nil {
+		return nil
+	}
+	err := w.file.Close()
+	w.file = nil
+	return err
+}
+
 // Save writes tx atomically via a temporary file and rename.
 func (s *Store) Save(tx *Transaction) error {
 	if tx == nil {
@@ -133,10 +217,14 @@ func (s *Store) Save(tx *Transaction) error {
 		return fmt.Errorf("commit journal file: %w", err)
 	}
 	tmpPath = ""
+	if tx.Status != StatusInProgress {
+		_ = os.Remove(s.walPath(tx.ID))
+	}
 	return nil
 }
 
-// Load reads a single transaction journal by ID.
+// Load reads a single transaction journal by ID, replaying any uncompacted WAL sidecar
+// so interrupted or crashed runs remain cleanly revertible.
 func (s *Store) Load(id string) (*Transaction, error) {
 	if err := validateID(id); err != nil {
 		return nil, err
@@ -149,7 +237,60 @@ func (s *Store) Load(id string) (*Transaction, error) {
 	if err := json.Unmarshal(data, &tx); err != nil {
 		return nil, fmt.Errorf("decode journal %s: %w", id, err)
 	}
+	s.replayWAL(&tx)
 	return &tx, nil
+}
+
+func (s *Store) replayWAL(tx *Transaction) {
+	f, err := os.Open(s.walPath(tx.ID))
+	if err != nil {
+		return
+	}
+	defer f.Close()
+
+	seenDir := make(map[string]bool, len(tx.CreatedDirs))
+	for _, d := range tx.CreatedDirs {
+		seenDir[d] = true
+	}
+	seenMove := make(map[string]bool, len(tx.Moves))
+	for _, m := range tx.Moves {
+		seenMove[m.From+"\x00"+m.To] = true
+	}
+
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 0, 64*1024), 1<<20)
+	replayed := false
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" {
+			continue
+		}
+		var rec walRecord
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			// Ignore a torn trailing line from an abrupt crash.
+			continue
+		}
+		switch rec.Type {
+		case "dir":
+			if rec.Dir != "" && !seenDir[rec.Dir] {
+				seenDir[rec.Dir] = true
+				tx.CreatedDirs = append(tx.CreatedDirs, rec.Dir)
+				replayed = true
+			}
+		case "move":
+			if rec.Move != nil {
+				key := rec.Move.From + "\x00" + rec.Move.To
+				if !seenMove[key] {
+					seenMove[key] = true
+					tx.Moves = append(tx.Moves, *rec.Move)
+					replayed = true
+				}
+			}
+		}
+	}
+	if replayed && tx.Status == StatusInProgress && (len(tx.Moves) > 0 || len(tx.CreatedDirs) > 0) {
+		tx.Status = StatusPartial
+	}
 }
 
 // List returns stored transactions ordered newest-first. If limit > 0, at most limit entries are returned.

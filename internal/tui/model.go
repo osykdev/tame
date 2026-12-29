@@ -108,6 +108,10 @@ type applyDoneMsg struct {
 	err error
 }
 
+type applyProgressMsg struct {
+	progress executor.Progress
+}
+
 type updateCheckMsg struct {
 	res    *updater.CheckResult
 	manual bool
@@ -145,10 +149,11 @@ type Model struct {
 	statusIsErr      bool
 
 	// Active LLM planning cancellation, progress streaming & elapsed timer
-	planReqID      int
-	planCancel     context.CancelFunc
-	planProgressCh chan llm.PlanProgress
-	planIsRefine   bool
+	planReqID       int
+	planCancel      context.CancelFunc
+	planProgressCh  chan llm.PlanProgress
+	applyProgressCh chan executor.Progress
+	planIsRefine    bool
 	planStartedAt  time.Time
 	planElapsed    int
 
@@ -359,15 +364,56 @@ func (m Model) planCmdWithContext(ctx context.Context, reqID int, prompt string,
 	}
 }
 
+func waitApplyProgressCmd(ch <-chan executor.Progress) tea.Cmd {
+	if ch == nil {
+		return nil
+	}
+	return func() tea.Msg {
+		p, ok := <-ch
+		if !ok {
+			return nil
+		}
+		return applyProgressMsg{progress: p}
+	}
+}
+
+func (m *Model) startApplying(stagedValid int) tea.Cmd {
+	ch := make(chan executor.Progress, 64)
+	m.applyProgressCh = ch
+	m.state = StateApplying
+	m.planningLabel = fmt.Sprintf("Applying 0/%d moves…", stagedValid)
+	return tea.Batch(
+		m.spinner.Tick,
+		waitApplyProgressCmd(ch),
+		m.applyCmdWithProgress(ch),
+	)
+}
+
 func (m Model) applyCmd() tea.Cmd {
+	return m.applyCmdWithProgress(nil)
+}
+
+func (m Model) applyCmdWithProgress(ch chan executor.Progress) tea.Cmd {
 	plan := m.plan
 	store := m.opts.Store
 	meta := executor.ApplyMeta{
 		Prompt: m.opts.Prompt,
 		Model:  m.opts.Provider.ModelName(),
 	}
+	var onProgress func(executor.Progress)
+	if ch != nil {
+		onProgress = func(p executor.Progress) {
+			select {
+			case ch <- p:
+			default:
+			}
+		}
+	}
 	return func() tea.Msg {
-		tx, err := executor.Apply(context.Background(), plan, store, meta, nil)
+		if ch != nil {
+			defer close(ch)
+		}
+		tx, err := executor.Apply(context.Background(), plan, store, meta, onProgress)
 		return applyDoneMsg{tx: tx, err: err}
 	}
 }
@@ -427,6 +473,13 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.planningLabel = msg.progress.Message
 			}
 			return m, waitPlanProgressCmd(msg.reqID, m.planProgressCh)
+		}
+		return m, nil
+
+	case applyProgressMsg:
+		if m.state == StateApplying {
+			m.planningLabel = fmt.Sprintf("Applying %d/%d moves…", msg.progress.Completed, msg.progress.Total)
+			return m, waitApplyProgressCmd(m.applyProgressCh)
 		}
 		return m, nil
 
@@ -765,12 +818,30 @@ func (m Model) viewPreflight() string {
 		fmt.Sprintf("Estimated tokens : ~%d tokens", m.estimatedTokens),
 	}
 	if m.largeStats.IsLarge {
+		var parts []string
 		if m.largeStats.ClusterCount > 0 {
-			lines = append(lines, fmt.Sprintf("Large-folder mode: %d pattern clusters (%d files) · %d unique (%d batch(es))",
-				m.largeStats.ClusterCount, m.largeStats.ClusteredFiles, m.largeStats.UniqueFiles, m.largeStats.BatchCount))
-		} else {
-			lines = append(lines, fmt.Sprintf("Large-folder mode: %d unique files (%d parallel batch(es))",
-				m.largeStats.UniqueFiles, m.largeStats.BatchCount))
+			cWord := "clusters"
+			if m.largeStats.ClusterCount == 1 {
+				cWord = "cluster"
+			}
+			parts = append(parts, fmt.Sprintf("%d %s (%d)", m.largeStats.ClusterCount, cWord, m.largeStats.ClusteredFiles))
+		}
+		if m.largeStats.FastTrackFiles > 0 {
+			parts = append(parts, fmt.Sprintf("%d fast-track", m.largeStats.FastTrackFiles))
+		}
+		if m.largeStats.UniqueFiles > 0 {
+			if m.largeStats.InlineStage1 {
+				parts = append(parts, fmt.Sprintf("%d unique (inline)", m.largeStats.UniqueFiles))
+			} else {
+				bWord := "batches"
+				if m.largeStats.BatchCount == 1 {
+					bWord = "batch"
+				}
+				parts = append(parts, fmt.Sprintf("%d unique (%d %s)", m.largeStats.UniqueFiles, m.largeStats.BatchCount, bWord))
+			}
+		}
+		if len(parts) > 0 {
+			lines = append(lines, "Large-folder     : "+strings.Join(parts, " · "))
 		}
 	}
 	if m.opts.Prompt != "" {

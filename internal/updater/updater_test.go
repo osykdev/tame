@@ -81,9 +81,8 @@ func TestCheckForUpdateRedirectAnd24hCacheAndOptOut(t *testing.T) {
 
 	baseNow := time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC)
 
-	// First check hits network and writes cache
+	// Default live check hits network every time so newly published releases appear immediately
 	res, err := CheckForUpdate(context.Background(), "0.1.1", CheckOptions{
-		CachePath:  cachePath,
 		HTTPClient: httpClient,
 		Now:        func() time.Time { return baseNow },
 	})
@@ -91,33 +90,51 @@ func TestCheckForUpdateRedirectAnd24hCacheAndOptOut(t *testing.T) {
 		t.Fatalf("CheckForUpdate: %v", err)
 	}
 	if !res.UpdateAvailable || res.LatestVersion != "0.1.2" || res.FromCache {
-		t.Fatalf("unexpected first check result: %+v", res)
+		t.Fatalf("unexpected live check result: %+v", res)
 	}
 	if atomic.LoadInt32(&hits) != 1 {
 		t.Fatalf("expected 1 network hit, got %d", hits)
 	}
 
-	// Second check within 24h reads from cache without network call
+	// Second default live check also queries live (no stale 24h block)
+	resLive2, err := CheckForUpdate(context.Background(), "0.1.1", CheckOptions{
+		HTTPClient: httpClient,
+		Now:        func() time.Time { return baseNow.Add(1 * time.Minute) },
+	})
+	if err != nil || resLive2.FromCache || atomic.LoadInt32(&hits) != 2 {
+		t.Fatalf("expected second default check to query live, got res=%+v hits=%d err=%v", resLive2, hits, err)
+	}
+
+	// Opt-in UseCache writes and serves from 24h local cache
+	_, err = CheckForUpdate(context.Background(), "0.1.1", CheckOptions{
+		CachePath:  cachePath,
+		UseCache:   true,
+		HTTPClient: httpClient,
+		Now:        func() time.Time { return baseNow },
+	})
+	if err != nil {
+		t.Fatalf("CheckForUpdate cache prime: %v", err)
+	}
 	res2, err := CheckForUpdate(context.Background(), "0.1.1", CheckOptions{
 		CachePath:  cachePath,
+		UseCache:   true,
 		HTTPClient: httpClient,
 		Now:        func() time.Time { return baseNow.Add(3 * time.Hour) },
 	})
 	if err != nil {
 		t.Fatalf("CheckForUpdate cached: %v", err)
 	}
-	if !res2.FromCache || !res2.UpdateAvailable || atomic.LoadInt32(&hits) != 1 {
+	if !res2.FromCache || !res2.UpdateAvailable || atomic.LoadInt32(&hits) != 3 {
 		t.Fatalf("expected cached hit without network call, got res=%+v hits=%d", res2, hits)
 	}
 
-	// Opt-out via env var skips update check cleanly
+	// Opt-out via env var skips passive live check cleanly
 	t.Setenv("TAME_NO_UPDATE_CHECK", "1")
 	res3, err := CheckForUpdate(context.Background(), "0.1.1", CheckOptions{
-		CachePath:  cachePath,
 		HTTPClient: httpClient,
 		Now:        func() time.Time { return baseNow.Add(48 * time.Hour) },
 	})
-	if err != nil || res3.UpdateAvailable || atomic.LoadInt32(&hits) != 1 {
+	if err != nil || res3.UpdateAvailable || atomic.LoadInt32(&hits) != 3 {
 		t.Fatalf("expected opt-out skip, got res=%+v err=%v hits=%d", res3, err, hits)
 	}
 }

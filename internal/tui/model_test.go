@@ -509,7 +509,7 @@ func TestLargeFolderPreflightProgressAndCollapsedOverview(t *testing.T) {
 	m = next.(Model)
 
 	// 1. Preflight displays large-folder cluster breakdown
-	if !strings.Contains(m.View(), "Large-folder mode:") || !strings.Contains(m.View(), "pattern clusters") {
+	if !strings.Contains(m.View(), "Large-folder") || !strings.Contains(m.View(), "cluster") {
 		t.Fatalf("expected large-folder cluster summary in Preflight:\n%s", m.View())
 	}
 

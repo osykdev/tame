@@ -53,8 +53,10 @@ type CheckResult struct {
 type CheckOptions struct {
 	CachePath        string
 	LatestReleaseURL string
+	UseCache         bool // Opt-in 24h local cache; false (default) performs a live 302 redirect check.
 	BypassCache      bool
 	ForceDevCheck    bool
+	IgnoreOptOut     bool
 	HTTPClient       *http.Client
 	Now              func() time.Time
 }
@@ -224,7 +226,7 @@ func CheckForUpdate(ctx context.Context, currentVersion string, opts CheckOption
 		CheckedAt:      now,
 	}
 
-	if !opts.BypassCache && IsDisabledByEnv() {
+	if !opts.IgnoreOptOut && IsDisabledByEnv() {
 		return res, nil
 	}
 	if !opts.ForceDevCheck {
@@ -235,13 +237,13 @@ func CheckForUpdate(ctx context.Context, currentVersion string, opts CheckOption
 	}
 
 	cachePath := opts.CachePath
-	if cachePath == "" {
+	if opts.UseCache && cachePath == "" {
 		if p, err := DefaultCachePath(); err == nil {
 			cachePath = p
 		}
 	}
 
-	if !opts.BypassCache && cachePath != "" {
+	if opts.UseCache && !opts.BypassCache && cachePath != "" {
 		if cached, ok := loadCache(cachePath); ok && now.Sub(cached.CheckedAt) < CacheTTL {
 			res.LatestVersion = cached.LatestVersion
 			res.CheckedAt = cached.CheckedAt
@@ -256,7 +258,7 @@ func CheckForUpdate(ctx context.Context, currentVersion string, opts CheckOption
 		return nil, err
 	}
 
-	if cachePath != "" {
+	if opts.UseCache && cachePath != "" {
 		_ = saveCache(cachePath, cachedCheck{LatestVersion: latest, CheckedAt: now})
 	}
 
@@ -288,6 +290,7 @@ func PerformUpdate(ctx context.Context, currentVersion string, opts UpdateOption
 	checkOpts := opts.CheckOptions
 	checkOpts.BypassCache = true
 	checkOpts.ForceDevCheck = true
+	checkOpts.IgnoreOptOut = true
 
 	checkRes, err := CheckForUpdate(ctx, currentVersion, checkOpts)
 	if err != nil {

@@ -259,9 +259,7 @@ func (m Model) handleReviewKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.statusIsErr = true
 			return m, nil
 		}
-		m.state = StateApplying
-		m.planningLabel = fmt.Sprintf("Applying %d move(s)...", stagedValid)
-		return m, tea.Batch(m.spinner.Tick, m.applyCmd())
+		return m, m.startApplying(stagedValid)
 	}
 
 	return m, nil

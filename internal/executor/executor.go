@@ -139,16 +139,20 @@ func Apply(
 		Moves:       make([]history.RecordedMove, 0, len(staged)),
 		CreatedDirs: []string{},
 	}
-	if err := store.Save(tx); err != nil {
+	wal, err := store.OpenWAL(tx)
+	if err != nil {
 		return nil, fmt.Errorf("initialize transaction journal: %w", err)
 	}
+	defer wal.Close()
 
 	createdSet := make(map[string]bool)
 
 	markPartial := func(cause error) (*history.Transaction, error) {
 		if len(tx.Moves) > 0 || len(tx.CreatedDirs) > 0 {
 			tx.Status = history.StatusPartial
-			_ = store.Save(tx)
+			_ = wal.Commit(tx)
+		} else {
+			_ = wal.Close()
 		}
 		return tx, cause
 	}
@@ -161,8 +165,14 @@ func Apply(
 		absFrom := filepath.Join(plan.Root, filepath.FromSlash(op.From))
 		absTo := filepath.Join(plan.Root, filepath.FromSlash(op.To))
 
+		prevDirCount := len(tx.CreatedDirs)
 		if err := ensureParentDirs(plan.Root, op.To, createdSet, &tx.CreatedDirs); err != nil {
 			return markPartial(fmt.Errorf("create directory for %s: %w", op.To, err))
+		}
+		for _, newDir := range tx.CreatedDirs[prevDirCount:] {
+			if err := wal.AppendDir(newDir); err != nil {
+				return markPartial(fmt.Errorf("append wal dir %s: %w", newDir, err))
+			}
 		}
 
 		fi, err := os.Lstat(absFrom)
@@ -177,14 +187,15 @@ func Apply(
 			return markPartial(fmt.Errorf("move %s -> %s: %w", op.From, op.To, err))
 		}
 
-		tx.Moves = append(tx.Moves, history.RecordedMove{
+		mv := history.RecordedMove{
 			From:      op.From,
 			To:        op.To,
 			SizeBytes: fi.Size(),
 			ModTime:   fi.ModTime().UTC(),
-		})
-		if err := store.Save(tx); err != nil {
-			return markPartial(fmt.Errorf("flush journal after moving %s: %w", op.From, err))
+		}
+		tx.Moves = append(tx.Moves, mv)
+		if err := wal.AppendMove(mv); err != nil {
+			return markPartial(fmt.Errorf("flush wal after moving %s: %w", op.From, err))
 		}
 
 		if onProgress != nil {
@@ -198,7 +209,7 @@ func Apply(
 	}
 
 	tx.Status = history.StatusApplied
-	if err := store.Save(tx); err != nil {
+	if err := wal.Commit(tx); err != nil {
 		return tx, fmt.Errorf("finalize transaction journal: %w", err)
 	}
 	return tx, nil

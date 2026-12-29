@@ -24,7 +24,7 @@ Rule-based organizers work great for *"put every `.png` into `Images/`"*, but br
 - **Metadata-only & cost-transparent**: Shows file count, active model, and estimated tokens before any API call.
 - **BYOK + Local-first**: One OpenAI-compatible HTTP client works with **OpenAI** (`gpt-6-luna`, `gpt-6.2-sol`), **Google Gemini** (`gemini-3.8-flash`), **Ollama** (`qwen3.5:9b`, `gemma4:12b`), and **OpenRouter** — with live `/models` discovery, automatic fixed-temperature compatibility, and `json_schema` → `json_object` fallback for local models.
 - **3 Distinct Organization Strategies**: Proposes 3 non-overlapping folder structures per run (e.g., *By Topic*, *Numbered*, *By Timeline*) adapted to your files — flip through them instantly with `←`/`→` while keeping `Before` synchronized.
-- **Built for Massive Folders (up to 5,000+ files)**: Above 80 files, `tame` automatically switches to a hybrid engine — deterministic local pattern clustering (collapsing repetitive screenshots, photos, and timestamped exports) + 2-stage taxonomy design & parallel integer-ID batch classification — keeping 3 strategies, live batch progress, and O(1) TUI scrolling even on multi-thousand-file dumps.
+- **One Unified Engine from 5 to 5,000+ Files**: Every folder runs the same integer-ID planning engine — conservative local pattern clustering (collapsing repetitive screenshots, photos, and duplicate suffixes), unambiguous extension fast-track, deterministic timeline resolution, inline 1-call classification when `<= 40` unique files remain, and few-shot grounded parallel batch classification (6 concurrent workers) for larger dumps — backed by O(1) TUI rendering and an append-only WAL journal that applies thousands of moves in under a second.
 - **Split-pane Before | After TUI**: Side-by-side preview (with responsive tabbed fallback under 100 columns), `Space` per-file/per-folder staging toggles, **`e` inline destination editing** with live validation, and **`r` natural-language re-planning** that preserves your manual edits.
 - **Transactional JSON journal & `tame undo`**: Every move is flushed incrementally to `~/.local/state/tame/history/<tx-id>.json`. `tame undo` runs all-or-nothing pre-checks, restores files in reverse order, and removes newly created empty folders without ever overwriting existing files.
 - **Filesystem & macOS hardening**: Blocks path traversal (`..`), detects Unicode NFD/NFC and case-insensitive APFS collisions, never follows symlinks, and completely protects `.git`, `.DS_Store`, hidden files (by default), and macOS bundles (`.app`, `.pkg`, `.xcodeproj`, etc.).
@@ -53,9 +53,9 @@ CGO_ENABLED=0 go build -o ./bin/tame ./cmd/tame
 ```
 
 ### Updating
-`tame` checks GitHub Releases asynchronously (cached for 24 hours) and displays an update banner on the Home screen when a newer version is available. Press `U` on the Home screen or run:
+`tame` checks GitHub Releases asynchronously on Home launch (via lightweight 302 redirect, zero startup delay) and displays an update banner immediately when a newer version is available. Press `U` on the Home screen or run:
 ```bash
-tame update          # auto-detects Homebrew (`brew upgrade`) or performs SHA-256 verified binary self-update
+tame update          # quiet inline spinner · auto-detects Homebrew or SHA-256 verified binary self-update
 tame update --check  # check if a newer release is available without installing
 ```
 Set `TAME_NO_UPDATE_CHECK=1` to disable automatic background update checks.

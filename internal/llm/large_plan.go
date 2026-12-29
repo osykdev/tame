@@ -9,7 +9,9 @@ import (
 	"net/http"
 	"net/url"
 	"path"
+	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -24,11 +26,11 @@ const (
 	// LargeBatchSize is the number of unique files classified per parallel Stage 2 request.
 	LargeBatchSize = 100
 
-	// LargeRenameBatchSize is used when --rename is active on a large folder.
+	// LargeRenameBatchSize is used when --rename is active.
 	LargeRenameBatchSize = 50
 
 	// CloudMaxConcurrency bounds concurrent Stage 2 LLM calls against cloud endpoints.
-	CloudMaxConcurrency = 4
+	CloudMaxConcurrency = 6
 
 	// LocalMaxConcurrency serializes Stage 2 requests against local inference servers (e.g. Ollama).
 	LocalMaxConcurrency = 1
@@ -37,41 +39,58 @@ const (
 // retryBaseDelay is overridden in tests for instant retry verification.
 var retryBaseDelay = time.Second
 
-// LargePlanStats summarizes how a directory will be processed by the hybrid large-folder engine.
+var rePureYearFolder = regexp.MustCompile(`^(?:199\d|20\d{2})(?:년|年)?$`)
+
+// LargePlanStats summarizes how a directory will be processed by the unified planning engine.
 type LargePlanStats struct {
-	IsLarge        bool
+	IsLarge        bool // True when clustering, extension fast-track, or multi-batch Stage 2 applies.
 	TotalFiles     int
 	ClusterCount   int
 	ClusteredFiles int
+	FastTrackExts  int
+	FastTrackFiles int
 	UniqueFiles    int
 	BatchCount     int
+	InlineStage1   bool
 }
 
-// LargeFolderPlanInfo computes deterministic clustering and batching statistics for Preflight UI.
+// LargeFolderPlanInfo computes deterministic clustering, extension fast-track, and batching
+// statistics for Preflight UI and CLI output.
 func LargeFolderPlanInfo(scan *scanner.ScanResult, allowRename bool) LargePlanStats {
-	if scan == nil || len(scan.Entries) <= LargeFolderSinglePlanThreshold {
-		total := 0
-		if scan != nil {
-			total = len(scan.Entries)
-		}
-		return LargePlanStats{IsLarge: false, TotalFiles: total}
+	if scan == nil || len(scan.Entries) == 0 {
+		return LargePlanStats{}
 	}
 	sum := BuildClusterSummary(scan)
-	batchSize := LargeBatchSize
-	if allowRename {
-		batchSize = LargeRenameBatchSize
+	inline := !allowRename && len(sum.UniqueIndices) <= InlineClassifyThreshold
+
+	fastExtCount, fastFiles := 0, 0
+	if !allowRename && !inline {
+		exts, covered := UnambiguousExtCandidates(scan, sum.UniqueIndices, 2)
+		fastExtCount = len(exts)
+		fastFiles = covered
 	}
+
+	remainingUnique := max(0, len(sum.UniqueIndices)-fastFiles)
 	batches := 0
-	if len(sum.UniqueIndices) > 0 {
-		batches = (len(sum.UniqueIndices) + batchSize - 1) / batchSize
+	if !inline && remainingUnique > 0 {
+		batchSize := LargeBatchSize
+		if allowRename {
+			batchSize = LargeRenameBatchSize
+		}
+		batches = (remainingUnique + batchSize - 1) / batchSize
 	}
+
+	isLarge := len(sum.Clusters) > 0 || fastFiles > 0 || batches > 0
 	return LargePlanStats{
-		IsLarge:        true,
+		IsLarge:        isLarge,
 		TotalFiles:     sum.TotalFiles,
 		ClusterCount:   len(sum.Clusters),
 		ClusteredFiles: sum.ClusteredFiles,
-		UniqueFiles:    len(sum.UniqueIndices),
+		FastTrackExts:  fastExtCount,
+		FastTrackFiles: fastFiles,
+		UniqueFiles:    remainingUnique,
 		BatchCount:     batches,
+		InlineStage1:   inline,
 	}
 }
 
@@ -84,39 +103,59 @@ func isLocalEndpoint(rawURL string) bool {
 	return host == "localhost" || host == "127.0.0.1" || host == "::1" || strings.HasSuffix(host, ".local")
 }
 
-func estimateLargePlanTokens(req PlanRequest) int {
+func estimateUnifiedPlanTokens(req PlanRequest) int {
 	sum := BuildClusterSummary(req.Scan)
 	singleOption := req.CurrentPlan != nil || req.AllowRename
+	inlineFiles := !req.AllowRename && len(sum.UniqueIndices) <= InlineClassifyThreshold
 
-	stage1Msgs := buildLargeTaxonomyMessages(req, sum, singleOption, currentDirMap(req.CurrentPlan))
+	var fastExts []string
+	fastFiles := 0
+	if !req.AllowRename && !inlineFiles {
+		fastExts, fastFiles = UnambiguousExtCandidates(req.Scan, sum.UniqueIndices, 2)
+	}
+
+	var inlineIdxs []int
+	if inlineFiles {
+		inlineIdxs = SortUniqueIndicesForCohesion(req.Scan, sum.UniqueIndices)
+	}
+
+	stage1Msgs := buildUnifiedStage1Messages(req, sum, fastExts, inlineIdxs, singleOption, currentDirMap(req.CurrentPlan))
 	stage1Raw, _ := json.Marshal(stage1Msgs)
 	stage1In := int(math.Ceil(float64(len(stage1Raw)) / 4.0))
+
 	stage1Out := 950
 	if singleOption {
 		stage1Out = 450
 	}
+	if inlineFiles {
+		perFile := 8
+		if !singleOption {
+			perFile = 20
+		}
+		return stage1In + stage1Out + len(inlineIdxs)*perFile
+	}
 
 	batchSize := LargeBatchSize
-	perFileOut := 10
+	perFileOut := 9
 	if req.AllowRename {
 		batchSize = LargeRenameBatchSize
 		perFileOut = 26
 	}
-	uniqueCount := len(sum.UniqueIndices)
+	uniqueCount := max(0, len(sum.UniqueIndices)-fastFiles)
 	if uniqueCount == 0 {
 		return stage1In + stage1Out
 	}
 	batches := (uniqueCount + batchSize - 1) / batchSize
-	// Per batch: ~220 tokens system+taxonomy header + ~18 tokens per file input + compact output.
-	stage2Tokens := batches*240 + uniqueCount*(18+perFileOut)
+	stage2Tokens := batches*280 + uniqueCount*(20+perFileOut)
 	return stage1In + stage1Out + stage2Tokens
 }
 
 // --- Stage 1 wire types ---
 
 type stage1Folder struct {
-	Name string `json:"name"`
-	Desc string `json:"desc"`
+	Name     string   `json:"name"`
+	Desc     string   `json:"desc"`
+	Examples []string `json:"examples,omitempty"`
 }
 
 type stage1ClusterAssignment struct {
@@ -124,11 +163,23 @@ type stage1ClusterAssignment struct {
 	FolderIdx int    `json:"folder_idx"`
 }
 
+type stage1ExtAssignment struct {
+	Ext       string `json:"ext"`
+	FolderIdx int    `json:"folder_idx"`
+}
+
+type stage1FileAssignment struct {
+	ID        int `json:"id"`
+	FolderIdx int `json:"folder_idx"`
+}
+
 type stage1Option struct {
 	Title              string                    `json:"title"`
 	Summary            string                    `json:"summary"`
 	Folders            []stage1Folder            `json:"folders"`
 	ClusterAssignments []stage1ClusterAssignment `json:"cluster_assignments"`
+	ExtAssignments     []stage1ExtAssignment     `json:"ext_assignments,omitempty"`
+	FileAssignments    []stage1FileAssignment    `json:"file_assignments,omitempty"`
 }
 
 type stage1Response struct {
@@ -147,11 +198,25 @@ type stage2Response struct {
 	Assignments []stage2Assignment `json:"assignments"`
 }
 
-// planLarge runs the Hybrid 3-Stage Pipeline (Step 0 clustering -> Stage 1 taxonomy -> Stage 2 parallel ID batches).
-func (c *OpenAICompatClient) planLarge(ctx context.Context, req PlanRequest) (*PlanResponse, error) {
+// planUnified runs tame's single canonical algorithm for any folder size (1 to 5,000+ files):
+//   Step 0: conservative local pattern clustering + unambiguous extension detection
+//   Stage 1: taxonomy design (with few-shot examples), cluster/fast-track assignment,
+//            and inline integer-ID file assignment when unique files <= 40 (1 LLM round-trip!)
+//   Stage 2: deterministic Go pure-year timeline resolution + parallel integer-ID batch
+//            classification for any remaining unique files
+func (c *OpenAICompatClient) planUnified(ctx context.Context, req PlanRequest) (*PlanResponse, error) {
 	sum := BuildClusterSummary(req.Scan)
 	singleOption := req.CurrentPlan != nil || req.AllowRename
 	curMap := currentDirMap(req.CurrentPlan)
+
+	inlineMode := !req.AllowRename && len(sum.UniqueIndices) <= InlineClassifyThreshold
+	var inlineIndices []int
+	var fastExts []string
+	if inlineMode {
+		inlineIndices = SortUniqueIndicesForCohesion(req.Scan, sum.UniqueIndices)
+	} else if !req.AllowRename {
+		fastExts, _ = UnambiguousExtCandidates(req.Scan, sum.UniqueIndices, 2)
+	}
 
 	emitProgress := func(p PlanProgress) {
 		if req.OnProgress != nil {
@@ -163,23 +228,33 @@ func (c *OpenAICompatClient) planLarge(ctx context.Context, req PlanRequest) (*P
 	if singleOption {
 		stratLabel = "folder strategy"
 	}
-	emitProgress(PlanProgress{
-		Stage:            "taxonomy",
-		Message:          fmt.Sprintf("Stage 1/2 · Designing %s (%d files, %d pattern clusters)…", stratLabel, sum.TotalFiles, len(sum.Clusters)),
-		TotalUniqueFiles: len(sum.UniqueIndices),
-	})
+	if inlineMode {
+		emitProgress(PlanProgress{
+			Stage:            "taxonomy",
+			Message:          fmt.Sprintf("Designing %s (%d files)…", stratLabel, sum.TotalFiles),
+			TotalUniqueFiles: len(inlineIndices),
+		})
+	} else {
+		emitProgress(PlanProgress{
+			Stage:            "taxonomy",
+			Message:          fmt.Sprintf("Stage 1/2 · Designing %s (%d files, %d clusters)…", stratLabel, sum.TotalFiles, len(sum.Clusters)),
+			TotalUniqueFiles: len(sum.UniqueIndices),
+		})
+	}
 
-	// Stage 1: Design taxonomy + assign pattern clusters (retry once if >20% clusters omitted).
+	// Stage 1: Design taxonomy + assign clusters + (inline unique files OR fast-track extensions).
 	var (
 		tax            *stage1Response
 		usedModel      string
 		clusterAssigns []map[string]int
+		extAssigns     []map[string]int
+		inlineAssigns  []map[int]int
 		uniqueIndices  []int
 	)
 
 	for attempt := 0; attempt < 2; attempt++ {
-		msgs := buildLargeTaxonomyMessages(req, sum, singleOption, curMap)
-		rawTax, modelName, err := c.callStage1(ctx, msgs, singleOption)
+		msgs := buildUnifiedStage1Messages(req, sum, fastExts, inlineIndices, singleOption, curMap)
+		rawTax, modelName, err := c.callStage1(ctx, msgs, singleOption, inlineMode)
 		if err != nil {
 			return nil, fmt.Errorf("stage 1 taxonomy design failed: %w", err)
 		}
@@ -194,29 +269,58 @@ func (c *OpenAICompatClient) planLarge(ctx context.Context, req PlanRequest) (*P
 
 		tax = rawTax
 		clusterAssigns = assigns
+		extAssigns = resolveStage1ExtAssignments(rawTax, fastExts)
 
-		// Any remaining omitted clusters are unwrapped into Stage 2 uniqueIndices so nothing is dropped.
-		uniqueSet := make(map[int]bool, len(sum.UniqueIndices))
-		uniqueIndices = append([]int(nil), sum.UniqueIndices...)
-		for _, idx := range uniqueIndices {
-			uniqueSet[idx] = true
-		}
-		if len(omittedClusters) > 0 {
-			omittedSet := make(map[string]bool, len(omittedClusters))
-			for _, cid := range omittedClusters {
-				omittedSet[cid] = true
+		if inlineMode {
+			var omittedInline []int
+			inlineAssigns, omittedInline = resolveStage1InlineAssignments(rawTax, len(inlineIndices))
+			// Any omitted inline files or omitted clusters fall through cleanly to Stage 2!
+			uniqueSet := make(map[int]bool)
+			for _, localID := range omittedInline {
+				entryIdx := inlineIndices[localID]
+				if !uniqueSet[entryIdx] {
+					uniqueSet[entryIdx] = true
+					uniqueIndices = append(uniqueIndices, entryIdx)
+				}
 			}
-			for _, cl := range sum.Clusters {
-				if omittedSet[cl.ID] {
-					for _, entryIdx := range cl.EntryIndices {
-						if !uniqueSet[entryIdx] {
-							uniqueSet[entryIdx] = true
-							uniqueIndices = append(uniqueIndices, entryIdx)
+			if len(omittedClusters) > 0 {
+				omittedSet := make(map[string]bool, len(omittedClusters))
+				for _, cid := range omittedClusters {
+					omittedSet[cid] = true
+				}
+				for _, cl := range sum.Clusters {
+					if omittedSet[cl.ID] {
+						for _, entryIdx := range cl.EntryIndices {
+							if !uniqueSet[entryIdx] {
+								uniqueSet[entryIdx] = true
+								uniqueIndices = append(uniqueIndices, entryIdx)
+							}
 						}
 					}
 				}
 			}
-			sort.Ints(uniqueIndices)
+		} else {
+			uniqueSet := make(map[int]bool, len(sum.UniqueIndices))
+			uniqueIndices = append([]int(nil), sum.UniqueIndices...)
+			for _, idx := range uniqueIndices {
+				uniqueSet[idx] = true
+			}
+			if len(omittedClusters) > 0 {
+				omittedSet := make(map[string]bool, len(omittedClusters))
+				for _, cid := range omittedClusters {
+					omittedSet[cid] = true
+				}
+				for _, cl := range sum.Clusters {
+					if omittedSet[cl.ID] {
+						for _, entryIdx := range cl.EntryIndices {
+							if !uniqueSet[entryIdx] {
+								uniqueSet[entryIdx] = true
+								uniqueIndices = append(uniqueIndices, entryIdx)
+							}
+						}
+					}
+				}
+			}
 		}
 		break
 	}
@@ -224,6 +328,19 @@ func (c *OpenAICompatClient) planLarge(ctx context.Context, req PlanRequest) (*P
 	numOpts := len(tax.Options)
 	if numOpts == 0 {
 		return nil, errors.New("stage 1 returned no organizational strategies")
+	}
+
+	// Detect pure-year Timeline options (e.g. 2024년 / 2025년 / 2026년) for 100% deterministic Go assignment.
+	yearOptMaps := make([]map[int]int, numOpts)
+	var llmOptIndices []int
+	for o := 0; o < numOpts; o++ {
+		if !req.AllowRename {
+			if ym, ok := detectPureYearOption(tax.Options[o]); ok {
+				yearOptMaps[o] = ym
+				continue
+			}
+		}
+		llmOptIndices = append(llmOptIndices, o)
 	}
 
 	// Prepare final operations slices per option (1:1 indexed by scan.Entries).
@@ -235,11 +352,23 @@ func (c *OpenAICompatClient) planLarge(ctx context.Context, req PlanRequest) (*P
 		optAssigned[o] = make([]bool, len(req.Scan.Entries))
 	}
 
-	// Populate clustered files deterministically from Stage 1 assignments.
+	// 1. Deterministically assign every file for any pure-year Timeline option directly in Go!
+	for o := 0; o < numOpts; o++ {
+		if yearOptMaps[o] == nil {
+			continue
+		}
+		for entryIdx, entry := range req.Scan.Entries {
+			y := ExtractFileYear(norm.NFC.String(entry.RelPath), entry.ModTime)
+			fIdx := resolveYearFolderIdx(yearOptMaps[o], y)
+			optOps[o][entryIdx] = buildOpFromFolderIdx(entry, tax.Options[o], fIdx, "", fmt.Sprintf("Year %d", y))
+			optAssigned[o][entryIdx] = true
+		}
+	}
+
+	// 2. Populate clustered files deterministically from Stage 1 assignments for non-timeline options.
 	for _, cl := range sum.Clusters {
-		// Skip clusters that were unwrapped into uniqueIndices.
 		assignedInAll := true
-		for o := 0; o < numOpts; o++ {
+		for _, o := range llmOptIndices {
 			if _, ok := clusterAssigns[o][cl.ID]; !ok {
 				assignedInAll = false
 				break
@@ -248,7 +377,7 @@ func (c *OpenAICompatClient) planLarge(ctx context.Context, req PlanRequest) (*P
 		if !assignedInAll {
 			continue
 		}
-		for o := 0; o < numOpts; o++ {
+		for _, o := range llmOptIndices {
 			fIdx := clusterAssigns[o][cl.ID]
 			for _, entryIdx := range cl.EntryIndices {
 				entry := req.Scan.Entries[entryIdx]
@@ -258,13 +387,76 @@ func (c *OpenAICompatClient) planLarge(ctx context.Context, req PlanRequest) (*P
 		}
 	}
 
-	// Stage 2: Classify remaining unique files in parallel chunks (skip if all files were clustered).
-	if len(uniqueIndices) > 0 {
+	// 3. Populate inline Stage-1 unique file assignments (when inlineMode == true).
+	if inlineMode && len(inlineIndices) > 0 && len(llmOptIndices) > 0 {
+		for localID, entryIdx := range inlineIndices {
+			assignedInAll := true
+			for _, o := range llmOptIndices {
+				if _, ok := inlineAssigns[o][localID]; !ok {
+					assignedInAll = false
+					break
+				}
+			}
+			if !assignedInAll {
+				continue
+			}
+			entry := req.Scan.Entries[entryIdx]
+			for _, o := range llmOptIndices {
+				fIdx := inlineAssigns[o][localID]
+				optOps[o][entryIdx] = buildOpFromFolderIdx(entry, tax.Options[o], fIdx, "", "")
+				optAssigned[o][entryIdx] = true
+			}
+		}
+	}
+
+	// 4. Apply Stage 1 unambiguous extension fast-track assignments and collect remaining Stage 2 indices.
+	stage2Indices := make([]int, 0, len(uniqueIndices))
+	for _, entryIdx := range uniqueIndices {
+		if len(llmOptIndices) == 0 {
+			continue
+		}
+		// Skip if already assigned inline in Step 3.
+		allDone := true
+		for _, o := range llmOptIndices {
+			if !optAssigned[o][entryIdx] {
+				allDone = false
+				break
+			}
+		}
+		if allDone {
+			continue
+		}
+
+		entry := req.Scan.Entries[entryIdx]
+		ext := strings.ToLower(entry.Ext)
+		if !req.AllowRename && IsUnambiguousExt(ext) {
+			allFast := true
+			for _, o := range llmOptIndices {
+				if _, ok := extAssigns[o][ext]; !ok {
+					allFast = false
+					break
+				}
+			}
+			if allFast {
+				for _, o := range llmOptIndices {
+					fIdx := extAssigns[o][ext]
+					optOps[o][entryIdx] = buildOpFromFolderIdx(entry, tax.Options[o], fIdx, "", "File type "+ext)
+					optAssigned[o][entryIdx] = true
+				}
+				continue
+			}
+		}
+		stage2Indices = append(stage2Indices, entryIdx)
+	}
+
+	// 5. Stage 2: Cohesion-sort remaining unique files and classify in parallel chunks.
+	if len(stage2Indices) > 0 && len(llmOptIndices) > 0 {
+		stage2Indices = SortUniqueIndicesForCohesion(req.Scan, stage2Indices)
 		batchSize := LargeBatchSize
 		if req.AllowRename {
 			batchSize = LargeRenameBatchSize
 		}
-		chunks := chunkInts(uniqueIndices, batchSize)
+		chunks := chunkInts(stage2Indices, batchSize)
 		totalBatches := len(chunks)
 
 		concurrency := CloudMaxConcurrency
@@ -277,11 +469,11 @@ func (c *OpenAICompatClient) planLarge(ctx context.Context, req PlanRequest) (*P
 
 		emitProgress(PlanProgress{
 			Stage:            "classify",
-			Message:          fmt.Sprintf("Stage 2/2 · Classifying unique files · batch 0/%d (0/%d)…", totalBatches, len(uniqueIndices)),
+			Message:          fmt.Sprintf("Stage 2/2 · Classifying unique files · batch 0/%d (0/%d)…", totalBatches, len(stage2Indices)),
 			CompletedBatches: 0,
 			TotalBatches:     totalBatches,
 			ClassifiedFiles:  0,
-			TotalUniqueFiles: len(uniqueIndices),
+			TotalUniqueFiles: len(stage2Indices),
 		})
 
 		type batchResult struct {
@@ -310,7 +502,7 @@ func (c *OpenAICompatClient) planLarge(ctx context.Context, req PlanRequest) (*P
 						return
 					}
 					chunk := chunks[chunkIdx]
-					items, err := c.runStage2BatchWithRetry(batchCtx, req, tax, chunk, curMap)
+					items, err := c.runStage2BatchWithRetry(batchCtx, req, tax, llmOptIndices, chunk, curMap)
 					if err != nil {
 						firstErrMu.Lock()
 						if firstErr == nil {
@@ -325,11 +517,11 @@ func (c *OpenAICompatClient) planLarge(ctx context.Context, req PlanRequest) (*P
 					doneF := int(classifiedFiles.Add(int32(len(chunk))))
 					emitProgress(PlanProgress{
 						Stage:            "classify",
-						Message:          fmt.Sprintf("Stage 2/2 · Classifying unique files · batch %d/%d (%d/%d)…", doneB, totalBatches, doneF, len(uniqueIndices)),
+						Message:          fmt.Sprintf("Stage 2/2 · Classifying unique files · batch %d/%d (%d/%d)…", doneB, totalBatches, doneF, len(stage2Indices)),
 						CompletedBatches: doneB,
 						TotalBatches:     totalBatches,
 						ClassifiedFiles:  doneF,
-						TotalUniqueFiles: len(uniqueIndices),
+						TotalUniqueFiles: len(stage2Indices),
 					})
 				}
 			}()
@@ -359,8 +551,8 @@ func (c *OpenAICompatClient) planLarge(ctx context.Context, req PlanRequest) (*P
 			for localID, entryIdx := range chunk {
 				entry := req.Scan.Entries[entryIdx]
 				assign, ok := byLocalID[localID]
-				for o := 0; o < numOpts; o++ {
-					if !ok || o >= len(assign.F) || assign.F[o] < -1 || assign.F[o] >= len(tax.Options[o].Folders) {
+				for pos, o := range llmOptIndices {
+					if !ok || pos >= len(assign.F) || assign.F[pos] < -1 || assign.F[pos] >= len(tax.Options[o].Folders) {
 						optOmitted[o]++
 						optOps[o][entryIdx] = planner.RawOperation{
 							From:   entry.RelPath,
@@ -374,7 +566,7 @@ func (c *OpenAICompatClient) planLarge(ctx context.Context, req PlanRequest) (*P
 					if req.AllowRename {
 						customName = strings.TrimSpace(assign.Name)
 					}
-					optOps[o][entryIdx] = buildOpFromFolderIdx(entry, tax.Options[o], assign.F[o], customName, "")
+					optOps[o][entryIdx] = buildOpFromFolderIdx(entry, tax.Options[o], assign.F[pos], customName, "")
 					optAssigned[o][entryIdx] = true
 				}
 			}
@@ -418,6 +610,36 @@ func (c *OpenAICompatClient) planLarge(ctx context.Context, req PlanRequest) (*P
 		Model:      usedModel,
 	}
 	return resp, nil
+}
+
+// detectPureYearOption returns a year->folderIdx map if every folder in opt is a distinct 4-digit year folder.
+func detectPureYearOption(opt stage1Option) (map[int]int, bool) {
+	if len(opt.Folders) < 2 {
+		return nil, false
+	}
+	ym := make(map[int]int, len(opt.Folders))
+	for idx, f := range opt.Folders {
+		name := strings.TrimSpace(norm.NFC.String(f.Name))
+		if !rePureYearFolder.MatchString(name) {
+			return nil, false
+		}
+		y, err := strconv.Atoi(name[:4])
+		if err != nil {
+			return nil, false
+		}
+		if _, dup := ym[y]; dup {
+			return nil, false
+		}
+		ym[y] = idx
+	}
+	return ym, true
+}
+
+func resolveYearFolderIdx(yearMap map[int]int, year int) int {
+	if idx, ok := yearMap[year]; ok {
+		return idx
+	}
+	return -1
 }
 
 func buildOpFromFolderIdx(entry scanner.FileEntry, opt stage1Option, folderIdx int, customBaseName string, reasonPrefix string) planner.RawOperation {
@@ -485,7 +707,27 @@ func dominantClusterCurDir(scan *scanner.ScanResult, cl PatternCluster, curMap m
 	return bestDir
 }
 
-func buildLargeTaxonomyMessages(req PlanRequest, sum *ClusterSummary, singleOption bool, curMap map[string]string) []chatMessage {
+func compactSizeHint(n int64) string {
+	switch {
+	case n >= 1<<30:
+		return fmt.Sprintf("%.1fGB", float64(n)/float64(1<<30))
+	case n >= 1<<20:
+		return fmt.Sprintf("%.0fMB", float64(n)/float64(1<<20))
+	case n >= 1<<10:
+		return fmt.Sprintf("%.0fKB", float64(n)/float64(1<<10))
+	default:
+		return fmt.Sprintf("%dB", n)
+	}
+}
+
+func buildUnifiedStage1Messages(
+	req PlanRequest,
+	sum *ClusterSummary,
+	fastExts []string,
+	inlineIndices []int,
+	singleOption bool,
+	curMap map[string]string,
+) []chatMessage {
 	type clusterPayload struct {
 		ID        string   `json:"id"`
 		Pattern   string   `json:"pattern"`
@@ -498,20 +740,31 @@ func buildLargeTaxonomyMessages(req PlanRequest, sum *ClusterSummary, singleOpti
 	type samplePayload struct {
 		Name      string `json:"name"`
 		Ext       string `json:"ext"`
+		Size      string `json:"size"`
+		Year      int    `json:"year"`
+		CurFolder string `json:"cur_folder,omitempty"`
+	}
+	type inlineFilePayload struct {
+		ID        int    `json:"id"`
+		Name      string `json:"name"`
+		Ext       string `json:"ext"`
+		Size      string `json:"size"`
 		Year      int    `json:"year"`
 		CurFolder string `json:"cur_folder,omitempty"`
 	}
 	type stage1Payload struct {
-		FolderLanguage        string           `json:"folder_language"`
-		TotalFiles            int              `json:"total_files"`
-		ExistingDirs          []string         `json:"existing_dirs"`
-		ExtCounts             map[string]int   `json:"ext_counts"`
-		YearCounts            map[int]int      `json:"year_counts"`
-		Clusters              []clusterPayload `json:"clusters"`
-		SampleUniqueFiles     []samplePayload  `json:"sample_unique_files"`
-		CurrentFolders        map[string]int   `json:"current_folders,omitempty"`
-		Instruction           string           `json:"instruction,omitempty"`
-		RefinementInstruction string           `json:"refinement_instruction,omitempty"`
+		FolderLanguage        string              `json:"folder_language"`
+		TotalFiles            int                 `json:"total_files"`
+		ExistingDirs          []string            `json:"existing_dirs"`
+		ExtCounts             map[string]int      `json:"ext_counts"`
+		YearCounts            map[int]int         `json:"year_counts"`
+		Clusters              []clusterPayload    `json:"clusters"`
+		FastTrackExts         []string            `json:"fast_track_exts,omitempty"`
+		InlineFiles           []inlineFilePayload `json:"inline_files,omitempty"`
+		SampleUniqueFiles     []samplePayload     `json:"sample_unique_files,omitempty"`
+		CurrentFolders        map[string]int      `json:"current_folders,omitempty"`
+		Instruction           string              `json:"instruction,omitempty"`
+		RefinementInstruction string              `json:"refinement_instruction,omitempty"`
 	}
 
 	clusters := make([]clusterPayload, 0, len(sum.Clusters))
@@ -527,32 +780,52 @@ func buildLargeTaxonomyMessages(req PlanRequest, sum *ClusterSummary, singleOpti
 		})
 	}
 
-	sampleIdxs := StratifiedSampleIndices(req.Scan, sum.UniqueIndices, MaxStage1SampleFiles)
-	samples := make([]samplePayload, 0, len(sampleIdxs))
-	for _, idx := range sampleIdxs {
-		e := req.Scan.Entries[idx]
-		nfc := norm.NFC.String(e.RelPath)
-		samples = append(samples, samplePayload{
-			Name:      nfc,
-			Ext:       e.Ext,
-			Year:      ExtractFileYear(nfc, e.ModTime),
-			CurFolder: curMap[e.RelPath],
-		})
-	}
-
 	existingDirs := make([]string, 0, len(req.Scan.ExistingDirs))
 	for _, d := range req.Scan.ExistingDirs {
 		existingDirs = append(existingDirs, norm.NFC.String(d))
 	}
 
 	payload := stage1Payload{
-		FolderLanguage:    DetectFolderLanguage(req.Scan),
-		TotalFiles:        sum.TotalFiles,
-		ExistingDirs:      existingDirs,
-		ExtCounts:         topExtCounts(sum.ExtCounts, 15),
-		YearCounts:        sum.YearCounts,
-		Clusters:          clusters,
-		SampleUniqueFiles: samples,
+		FolderLanguage: DetectFolderLanguage(req.Scan),
+		TotalFiles:     sum.TotalFiles,
+		ExistingDirs:   existingDirs,
+		ExtCounts:      topExtCounts(sum.ExtCounts, 15),
+		YearCounts:     sum.YearCounts,
+		Clusters:       clusters,
+		FastTrackExts:  fastExts,
+	}
+
+	inlineMode := len(inlineIndices) > 0
+	if inlineMode {
+		inFiles := make([]inlineFilePayload, 0, len(inlineIndices))
+		for localID, idx := range inlineIndices {
+			e := req.Scan.Entries[idx]
+			nfc := norm.NFC.String(e.RelPath)
+			inFiles = append(inFiles, inlineFilePayload{
+				ID:        localID,
+				Name:      nfc,
+				Ext:       e.Ext,
+				Size:      compactSizeHint(e.SizeBytes),
+				Year:      ExtractFileYear(nfc, e.ModTime),
+				CurFolder: curMap[e.RelPath],
+			})
+		}
+		payload.InlineFiles = inFiles
+	} else {
+		sampleIdxs := StratifiedSampleIndices(req.Scan, sum.UniqueIndices, MaxStage1SampleFiles)
+		samples := make([]samplePayload, 0, len(sampleIdxs))
+		for _, idx := range sampleIdxs {
+			e := req.Scan.Entries[idx]
+			nfc := norm.NFC.String(e.RelPath)
+			samples = append(samples, samplePayload{
+				Name:      nfc,
+				Ext:       e.Ext,
+				Size:      compactSizeHint(e.SizeBytes),
+				Year:      ExtractFileYear(nfc, e.ModTime),
+				CurFolder: curMap[e.RelPath],
+			})
+		}
+		payload.SampleUniqueFiles = samples
 	}
 
 	if req.CurrentPlan != nil {
@@ -566,47 +839,54 @@ func buildLargeTaxonomyMessages(req PlanRequest, sum *ClusterSummary, singleOpti
 		payload.Instruction = req.Prompt
 	}
 
+	inlineRule := ""
+	if inlineMode {
+		inlineRule = fmt.Sprintf(`
+- INLINE FILE ASSIGNMENTS: Because "inline_files" contains all %d unique files (id 0..%d), assign EVERY SINGLE id from 0 to %d in "file_assignments" ([{"id":0,"folder_idx":0}, ...]) for EVERY option! Never skip an ID.`, len(inlineIndices), len(inlineIndices)-1, len(inlineIndices)-1)
+	}
+
 	var sys string
 	if req.CurrentPlan != nil {
-		sys = `You are tame, a safe local directory organizer (Stage 1: Refinement Taxonomy Design).
-Given current folder counts, pattern clusters (with their cur_folder), sample unique files, and "refinement_instruction", produce EXACTLY 1 refined folder taxonomy and assign EVERY cluster in "clusters" to a folder index.
+		sys = `You are tame, a safe local directory organizer (Refinement Taxonomy & Integer-ID Assignment).
+Given current folder counts, pattern clusters (with cur_folder), unique files, and "refinement_instruction", produce EXACTLY 1 refined folder taxonomy and assign EVERY cluster in "clusters" (and every ext in "fast_track_exts" / every id in "inline_files" if present) to a 0-based "folder_idx" (or -1 for root).
 
 Strict rules:
 1. "title" (1-3 words), "summary", and each folder's "desc" MUST be concise English.
 2. ALL folder "name" values MUST be written in "folder_language".
-3. Preserve existing folders untouched by "refinement_instruction" whenever appropriate.
-4. Never use absolute paths, "..", ".git", ".DS_Store", or macOS bundle names (.app, .pkg, etc.).
-5. Assign EVERY cluster_id from "clusters" in "cluster_assignments" using 0-based "folder_idx" (or -1 to keep at root).
-6. Return ONLY JSON: {"options":[{"title":"Refined","summary":"...","folders":[{"name":"...","desc":"..."}],"cluster_assignments":[{"cluster_id":"C1","folder_idx":0}]}]}`
+3. For each folder, provide 1-2 real filenames from the input in "examples".
+4. Preserve existing folders untouched by "refinement_instruction" whenever appropriate.
+5. Never use absolute paths, "..", ".git", ".DS_Store", or macOS bundle names (.app, .pkg, etc.).` + inlineRule + `
+6. Return ONLY JSON: {"options":[{"title":"Refined","summary":"...","folders":[{"name":"...","desc":"...","examples":["a.pdf"]}],"cluster_assignments":[],"ext_assignments":[],"file_assignments":[]}]}`
 	} else if singleOption {
-		sys = `You are tame, a safe local directory organizer (Stage 1: Taxonomy Design).
-Given folder statistics, pattern clusters, and representative unique files, design EXACTLY 1 clean, cohesive folder taxonomy (4-8 folders) and assign EVERY cluster in "clusters" to a folder index.
+		sys = `You are tame, a safe local directory organizer (Taxonomy Design).
+Given folder statistics, pattern clusters, and representative unique files, design EXACTLY 1 clean, cohesive folder taxonomy (4-8 folders) and assign EVERY cluster in "clusters" to a 0-based "folder_idx" (or -1 for root).
 
 Strict rules:
 1. "title" (1-3 words), "summary", and each folder's "desc" MUST be concise English.
 2. ALL folder "name" values MUST be written in "folder_language".
-3. Never use absolute paths, "..", ".git", ".DS_Store", or macOS bundle names (.app, .pkg, etc.).
-4. Assign EVERY cluster_id from "clusters" in "cluster_assignments" using 0-based "folder_idx" (or -1 to keep at root).
-5. Return ONLY JSON: {"options":[{"title":"By Topic","summary":"...","folders":[{"name":"...","desc":"..."}],"cluster_assignments":[{"cluster_id":"C1","folder_idx":0}]}]}`
+3. For each folder, provide 1-2 real filenames from the input in "examples" to ground Stage 2 classification.
+4. Never use absolute paths, "..", ".git", ".DS_Store", or macOS bundle names (.app, .pkg, etc.).
+5. Return ONLY JSON: {"options":[{"title":"By Topic","summary":"...","folders":[{"name":"...","desc":"...","examples":["a.pdf"]}],"cluster_assignments":[],"ext_assignments":[],"file_assignments":[]}]}`
 	} else {
-		sys = `You are tame, a safe local directory organizer (Stage 1: Multi-Strategy Taxonomy Design for a large folder).
-Given folder statistics, repetitive pattern clusters, and representative unique filenames, design EXACTLY 3 genuinely distinct, non-overlapping organizational strategies and assign EVERY cluster in "clusters" to a folder index for each strategy.
+		sys = `You are tame, a safe local directory organizer (Unified Multi-Strategy Taxonomy & Integer-ID Assignment).
+Given folder statistics, repetitive pattern clusters, fast-track extensions (when present), and unique files, design EXACTLY 3 genuinely distinct, non-overlapping organizational strategies.
 
 Strict rules:
 1. MANDATORY LANGUAGE RULE:
    - Every option's "title" (1-3 words, e.g. "By Topic", "Numbered", "By Timeline"), "summary", and every folder's "desc" MUST be concise English.
-   - ALL folder "name" values MUST be written in the exact language specified by "folder_language" (e.g. Korean folder names when "folder_language" is "Korean").
-2. THREE STRUCTURALLY DIFFERENT STRATEGIES:
-   - Option 1 ("By Topic"): 4-8 descriptive semantic domain folders (e.g. separate screenshots, photos, receipts/finance, education/work docs, installers, dev/configs).
-   - Option 2 ("Numbered"): 4-7 zero-padded numbered workflow folders ("01_...", "02_...", ...) ordered by priority/category.
-   - Option 3 ("By Timeline"): Chronological year folders based on "year_counts" (e.g. "2024년", "2025년", "2026년" when Korean; "2024", "2025", "2026" when English). If all files share a single year, use a third distinct axis (e.g. "By File Format").
-3. CLUSTER ASSIGNMENTS:
-   - In EVERY option, assign EVERY cluster_id present in "clusters" to a 0-based "folder_idx" (or -1 to keep at root).
-   - Make each folder's "desc" clear and concrete so Stage 2 batch classifiers assign remaining unique files consistently.
-4. SAFETY:
+   - ALL folder "name" values MUST be written in the exact language specified by "folder_language" (e.g. natural Korean folder names when "folder_language" is "Korean", NEVER English names like "Education Documents").
+2. THREE STRUCTURALLY DIFFERENT STRATEGIES (NO SYNONYM DUPLICATES):
+   - Option 1 ("By Topic"): 3-8 descriptive semantic domain folders tailored to the files (separate domains cleanly — e.g. school/education vs civic/military notices like 예비군, shopping/receipts, screenshots, photos, installers, dev/configs; never dump recognizable items into a lazy "기타" bucket).
+   - Option 2 ("Numbered"): 3-7 zero-padded numbered workflow folders ("01_...", "02_...", ...) ordered by priority/category. Multiple files should share category folders (never 1 folder per file).
+   - Option 3 ("By Timeline"): Chronological pure year folders covering every year in "year_counts" (e.g. "2024년", "2025년", "2026년" when Korean; "2024", "2025", "2026" when English). If all files share a single year, choose a third distinct axis (e.g. "By File Format" or "By Actionability").
+3. FEW-SHOT FOLDER GROUNDING:
+   - For each folder, include 1-2 real sample filenames from the input in "examples".
+4. ASSIGNMENTS:
+   - Assign EVERY cluster_id from "clusters" in "cluster_assignments" and EVERY ext from "fast_track_exts" in "ext_assignments" using 0-based "folder_idx" (or -1 for root).` + inlineRule + `
+5. SAFETY:
    - Never use absolute paths, "..", ".git", ".DS_Store", or macOS bundle names (.app, .pkg, etc.).
    - Only reuse an existing directory from "existing_dirs" when genuinely matching.
-5. Return ONLY JSON: {"options":[{"title":"By Topic","summary":"...","folders":[{"name":"...","desc":"..."}],"cluster_assignments":[{"cluster_id":"C1","folder_idx":0}]}]}`
+6. Return ONLY JSON: {"options":[{"title":"By Topic","summary":"...","folders":[{"name":"...","desc":"...","examples":["a.pdf"]}],"cluster_assignments":[],"ext_assignments":[],"file_assignments":[]}]}`
 	}
 
 	userBytes, _ := json.Marshal(payload)
@@ -616,11 +896,72 @@ Strict rules:
 	}
 }
 
-func stage1JSONSchema() map[string]any {
+func stage1JSONSchema(inlineMode bool) map[string]any {
+	optProps := map[string]any{
+		"title":   map[string]any{"type": "string"},
+		"summary": map[string]any{"type": "string"},
+		"folders": map[string]any{
+			"type": "array",
+			"items": map[string]any{
+				"type":                 "object",
+				"additionalProperties": false,
+				"required":             []string{"name", "desc", "examples"},
+				"properties": map[string]any{
+					"name": map[string]any{"type": "string"},
+					"desc": map[string]any{"type": "string"},
+					"examples": map[string]any{
+						"type":  "array",
+						"items": map[string]any{"type": "string"},
+					},
+				},
+			},
+		},
+		"cluster_assignments": map[string]any{
+			"type": "array",
+			"items": map[string]any{
+				"type":                 "object",
+				"additionalProperties": false,
+				"required":             []string{"cluster_id", "folder_idx"},
+				"properties": map[string]any{
+					"cluster_id": map[string]any{"type": "string"},
+					"folder_idx": map[string]any{"type": "integer"},
+				},
+			},
+		},
+		"ext_assignments": map[string]any{
+			"type": "array",
+			"items": map[string]any{
+				"type":                 "object",
+				"additionalProperties": false,
+				"required":             []string{"ext", "folder_idx"},
+				"properties": map[string]any{
+					"ext":        map[string]any{"type": "string"},
+					"folder_idx": map[string]any{"type": "integer"},
+				},
+			},
+		},
+	}
+	required := []string{"title", "summary", "folders", "cluster_assignments", "ext_assignments"}
+	if inlineMode {
+		optProps["file_assignments"] = map[string]any{
+			"type": "array",
+			"items": map[string]any{
+				"type":                 "object",
+				"additionalProperties": false,
+				"required":             []string{"id", "folder_idx"},
+				"properties": map[string]any{
+					"id":         map[string]any{"type": "integer"},
+					"folder_idx": map[string]any{"type": "integer"},
+				},
+			},
+		}
+		required = append(required, "file_assignments")
+	}
+
 	return map[string]any{
 		"type": "json_schema",
 		"json_schema": map[string]any{
-			"name":   "tame_large_taxonomy",
+			"name":   "tame_unified_plan",
 			"strict": true,
 			"schema": map[string]any{
 				"type":                 "object",
@@ -632,35 +973,8 @@ func stage1JSONSchema() map[string]any {
 						"items": map[string]any{
 							"type":                 "object",
 							"additionalProperties": false,
-							"required":             []string{"title", "summary", "folders", "cluster_assignments"},
-							"properties": map[string]any{
-								"title":   map[string]any{"type": "string"},
-								"summary": map[string]any{"type": "string"},
-								"folders": map[string]any{
-									"type": "array",
-									"items": map[string]any{
-										"type":                 "object",
-										"additionalProperties": false,
-										"required":             []string{"name", "desc"},
-										"properties": map[string]any{
-											"name": map[string]any{"type": "string"},
-											"desc": map[string]any{"type": "string"},
-										},
-									},
-								},
-								"cluster_assignments": map[string]any{
-									"type": "array",
-									"items": map[string]any{
-										"type":                 "object",
-										"additionalProperties": false,
-										"required":             []string{"cluster_id", "folder_idx"},
-										"properties": map[string]any{
-											"cluster_id": map[string]any{"type": "string"},
-											"folder_idx": map[string]any{"type": "integer"},
-										},
-									},
-								},
-							},
+							"required":             required,
+							"properties":           optProps,
 						},
 					},
 				},
@@ -669,9 +983,9 @@ func stage1JSONSchema() map[string]any {
 	}
 }
 
-func (c *OpenAICompatClient) callStage1(ctx context.Context, msgs []chatMessage, singleOption bool) (*stage1Response, string, error) {
+func (c *OpenAICompatClient) callStage1(ctx context.Context, msgs []chatMessage, singleOption bool, inlineMode bool) (*stage1Response, string, error) {
 	var parsed stage1Response
-	model, err := c.callJSONWithFallback(ctx, msgs, stage1JSONSchema(), func(content string) error {
+	model, err := c.callJSONWithFallback(ctx, msgs, stage1JSONSchema(inlineMode), func(content string) error {
 		var tmp stage1Response
 		if err := decodeJSONFlexible(content, &tmp); err != nil {
 			return err
@@ -707,7 +1021,7 @@ func sanitizeStage1Response(resp *stage1Response, singleOption bool) {
 		}
 		opt.Summary = strings.TrimSpace(opt.Summary)
 
-		// Sanitize folders while preserving index remap for cluster_assignments.
+		// Sanitize folders while preserving index remap for cluster, extension, and inline file assignments.
 		oldToNew := make(map[int]int, len(opt.Folders))
 		seen := make(map[string]int, len(opt.Folders))
 		cleanFolders := make([]stage1Folder, 0, len(opt.Folders))
@@ -725,24 +1039,37 @@ func sanitizeStage1Response(resp *stage1Response, singleOption bool) {
 			newIdx := len(cleanFolders)
 			seen[key] = newIdx
 			oldToNew[oldIdx] = newIdx
+			var cleanEx []string
+			for _, ex := range f.Examples {
+				if trimmed := strings.TrimSpace(ex); trimmed != "" && len(cleanEx) < 2 {
+					cleanEx = append(cleanEx, trimmed)
+				}
+			}
 			cleanFolders = append(cleanFolders, stage1Folder{
-				Name: cleanName,
-				Desc: strings.TrimSpace(f.Desc),
+				Name:     cleanName,
+				Desc:     strings.TrimSpace(f.Desc),
+				Examples: cleanEx,
 			})
 		}
 		opt.Folders = cleanFolders
 
-		for j := range opt.ClusterAssignments {
-			oldIdx := opt.ClusterAssignments[j].FolderIdx
+		remapIdx := func(oldIdx int) int {
 			if oldIdx < 0 {
-				opt.ClusterAssignments[j].FolderIdx = -1
-				continue
+				return -1
 			}
 			if mapped, ok := oldToNew[oldIdx]; ok {
-				opt.ClusterAssignments[j].FolderIdx = mapped
-			} else {
-				opt.ClusterAssignments[j].FolderIdx = -1
+				return mapped
 			}
+			return -1
+		}
+		for j := range opt.ClusterAssignments {
+			opt.ClusterAssignments[j].FolderIdx = remapIdx(opt.ClusterAssignments[j].FolderIdx)
+		}
+		for j := range opt.ExtAssignments {
+			opt.ExtAssignments[j].FolderIdx = remapIdx(opt.ExtAssignments[j].FolderIdx)
+		}
+		for j := range opt.FileAssignments {
+			opt.FileAssignments[j].FolderIdx = remapIdx(opt.FileAssignments[j].FolderIdx)
 		}
 	}
 }
@@ -800,16 +1127,74 @@ func resolveStage1ClusterAssignments(tax *stage1Response, clusters []PatternClus
 	return assigns, omitted
 }
 
+func resolveStage1InlineAssignments(tax *stage1Response, fileCount int) ([]map[int]int, []int) {
+	numOpts := len(tax.Options)
+	assigns := make([]map[int]int, numOpts)
+	pureYear := make([]bool, numOpts)
+	for o := 0; o < numOpts; o++ {
+		_, pureYear[o] = detectPureYearOption(tax.Options[o])
+		assigns[o] = make(map[int]int, fileCount)
+		for _, fa := range tax.Options[o].FileAssignments {
+			if fa.ID >= 0 && fa.ID < fileCount && fa.FolderIdx >= -1 && fa.FolderIdx < len(tax.Options[o].Folders) {
+				assigns[o][fa.ID] = fa.FolderIdx
+			}
+		}
+	}
+
+	var omitted []int
+	for id := 0; id < fileCount; id++ {
+		missing := false
+		for o := 0; o < numOpts; o++ {
+			if pureYear[o] {
+				continue
+			}
+			if _, ok := assigns[o][id]; !ok {
+				missing = true
+				break
+			}
+		}
+		if missing {
+			omitted = append(omitted, id)
+		}
+	}
+	return assigns, omitted
+}
+
+func resolveStage1ExtAssignments(tax *stage1Response, allowedExts []string) []map[string]int {
+	numOpts := len(tax.Options)
+	allowed := make(map[string]bool, len(allowedExts))
+	for _, e := range allowedExts {
+		if IsUnambiguousExt(e) {
+			allowed[strings.ToLower(e)] = true
+		}
+	}
+	assigns := make([]map[string]int, numOpts)
+	for o := 0; o < numOpts; o++ {
+		assigns[o] = make(map[string]int)
+		for _, ea := range tax.Options[o].ExtAssignments {
+			ext := strings.ToLower(strings.TrimSpace(ea.Ext))
+			if !allowed[ext] {
+				continue
+			}
+			if ea.FolderIdx >= -1 && ea.FolderIdx < len(tax.Options[o].Folders) {
+				assigns[o][ext] = ea.FolderIdx
+			}
+		}
+	}
+	return assigns
+}
+
 // --- Stage 2 batch runner ---
 
 func (c *OpenAICompatClient) runStage2BatchWithRetry(
 	ctx context.Context,
 	req PlanRequest,
 	tax *stage1Response,
+	llmOptIndices []int,
 	chunk []int,
 	curMap map[string]string,
 ) ([]stage2Assignment, error) {
-	msgs := buildStage2BatchMessages(req, tax, chunk, curMap)
+	msgs := buildStage2BatchMessages(req, tax, llmOptIndices, chunk, curMap)
 	schema := stage2JSONSchema(req.AllowRename)
 
 	var lastItems []stage2Assignment
@@ -827,7 +1212,7 @@ func (c *OpenAICompatClient) runStage2BatchWithRetry(
 			return nil, err
 		}
 
-		validCount := countValidAssignments(parsed.Assignments, len(chunk), len(tax.Options))
+		validCount := countValidAssignments(parsed.Assignments, len(chunk), len(llmOptIndices))
 		lastItems = parsed.Assignments
 		// Require at least 80% valid ID coverage; retry once if below threshold.
 		if validCount*5 >= len(chunk)*4 {
@@ -835,7 +1220,7 @@ func (c *OpenAICompatClient) runStage2BatchWithRetry(
 		}
 	}
 
-	validCount := countValidAssignments(lastItems, len(chunk), len(tax.Options))
+	validCount := countValidAssignments(lastItems, len(chunk), len(llmOptIndices))
 	return nil, fmt.Errorf("batch returned too few valid assignments (%d/%d files)", validCount, len(chunk))
 }
 
@@ -849,7 +1234,7 @@ func countValidAssignments(items []stage2Assignment, chunkLen int, numOpts int) 
 	return len(seen)
 }
 
-func buildStage2BatchMessages(req PlanRequest, tax *stage1Response, chunk []int, curMap map[string]string) []chatMessage {
+func buildStage2BatchMessages(req PlanRequest, tax *stage1Response, llmOptIndices []int, chunk []int, curMap map[string]string) []chatMessage {
 	type optSpec struct {
 		Idx     int      `json:"idx"`
 		Title   string   `json:"title"`
@@ -858,6 +1243,7 @@ func buildStage2BatchMessages(req PlanRequest, tax *stage1Response, chunk []int,
 	type fileSpec struct {
 		ID  int    `json:"id"`
 		P   string `json:"p"`
+		S   string `json:"s"`
 		Y   int    `json:"y"`
 		Cur string `json:"cur,omitempty"`
 	}
@@ -868,17 +1254,27 @@ func buildStage2BatchMessages(req PlanRequest, tax *stage1Response, chunk []int,
 		Instruction string     `json:"instruction,omitempty"`
 	}
 
-	opts := make([]optSpec, 0, len(tax.Options))
-	for i, o := range tax.Options {
+	opts := make([]optSpec, 0, len(llmOptIndices))
+	for pos, oIdx := range llmOptIndices {
+		o := tax.Options[oIdx]
 		fList := make([]string, 0, len(o.Folders))
 		for fi, f := range o.Folders {
-			if f.Desc != "" {
-				fList = append(fList, fmt.Sprintf("%d: %s (%s)", fi, f.Name, f.Desc))
+			detail := f.Desc
+			if len(f.Examples) > 0 {
+				exStr := "e.g. " + strings.Join(f.Examples, ", ")
+				if detail != "" {
+					detail += " | " + exStr
+				} else {
+					detail = exStr
+				}
+			}
+			if detail != "" {
+				fList = append(fList, fmt.Sprintf("%d: %s (%s)", fi, f.Name, detail))
 			} else {
 				fList = append(fList, fmt.Sprintf("%d: %s", fi, f.Name))
 			}
 		}
-		opts = append(opts, optSpec{Idx: i, Title: o.Title, Folders: fList})
+		opts = append(opts, optSpec{Idx: pos, Title: o.Title, Folders: fList})
 	}
 
 	files := make([]fileSpec, 0, len(chunk))
@@ -888,6 +1284,7 @@ func buildStage2BatchMessages(req PlanRequest, tax *stage1Response, chunk []int,
 		files = append(files, fileSpec{
 			ID:  localID,
 			P:   nfc,
+			S:   compactSizeHint(e.SizeBytes),
 			Y:   ExtractFileYear(nfc, e.ModTime),
 			Cur: curMap[e.RelPath],
 		})
@@ -904,7 +1301,8 @@ func buildStage2BatchMessages(req PlanRequest, tax *stage1Response, chunk []int,
 	if req.AllowRename {
 		sys = `You are tame (Stage 2: Batch Classifier with Rename).
 Classify EVERY file in "files" into the fixed folder list of option 0 using its integer "id" and 0-based folder index (or -1 to keep at root).
-You may also provide a cleaner filename (preserving the original extension) in "name", or omit/keep original if already clear.
+Use each folder's description and concrete "e.g." examples plus file size "s" and year "y" for consistent classification.
+You may also provide a cleaner filename (preserving the original extension) in "name", or keep original if already clear.
 If "cur" is provided, preserve the file's current folder unless "instruction" implies moving it.
 Return ONLY JSON: {"assignments":[{"id":0,"f":[1],"name":"clean_name.pdf"}]}`
 	} else {
@@ -913,11 +1311,11 @@ Classify EVERY SINGLE file in "files" across ALL %d locked strategies in "option
 
 Strict rules:
 1. Return an assignment entry for EVERY integer "id" from 0 to %d (never skip or duplicate IDs).
-2. For each file, "f" MUST be an array of EXACTLY %d integers — one 0-based folder index per option (or -1 to keep at root).
-3. Use ONLY valid folder indices defined in each option's "folders" list.
-4. For timeline/year options, prefer the year in the filename/field "y".
+2. For each file, "f" MUST be an array of EXACTLY %d integers — one 0-based folder index per option in "options" order (or -1 to keep at root).
+3. Use each folder's description and concrete "e.g." examples (plus filename "p", size "s", year "y") to maintain strict cross-batch consistency.
+4. Keep related files sharing the same project or topic in the same folder.
 5. If "cur" is present (refinement mode), keep the file in its current folder unless "instruction" requests changing it.
-6. Return ONLY compact JSON: {"assignments":[{"id":0,"f":[0,1,2]}]}`, len(tax.Options), len(chunk)-1, len(tax.Options))
+6. Return ONLY compact JSON: {"assignments":[{"id":0,"f":[0,1]}]}`, len(llmOptIndices), len(chunk)-1, len(llmOptIndices))
 	}
 
 	userBytes, _ := json.Marshal(payload)

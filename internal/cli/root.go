@@ -52,10 +52,10 @@ func DefaultDeps(version string) Deps {
 			return llm.NewOpenAICompatClient(cfg.BaseURL, cfg.Model, cfg.APIKey)
 		},
 		RunTUI: tui.Run,
-		CheckUpdate: func(ctx context.Context, currentVersion string, bypassCache bool) (*updater.CheckResult, error) {
+		CheckUpdate: func(ctx context.Context, currentVersion string, manual bool) (*updater.CheckResult, error) {
 			return updater.CheckForUpdate(ctx, currentVersion, updater.CheckOptions{
-				BypassCache:   bypassCache,
-				ForceDevCheck: bypassCache,
+				ForceDevCheck: manual,
+				IgnoreOptOut:  manual,
 			})
 		},
 		PerformUpdate: func(ctx context.Context, currentVersion string, force bool, stdout, stderr io.Writer) (*updater.UpdateOutcome, error) {
@@ -277,8 +277,13 @@ func runHeadless(
 		fmt.Fprintf(deps.Stderr, "tame: %d files · %s · ~%d tokens (metadata only)\n", len(scan.Entries), cfg.DisplayEndpoint(), estTokens)
 		if stats := llm.LargeFolderPlanInfo(scan, planOpts.AllowRename); stats.IsLarge {
 			if stats.ClusterCount > 0 {
-				fmt.Fprintf(deps.Stderr, "tame: large-folder mode (%d pattern clusters covering %d files · %d unique in %d batch(es))\n",
-					stats.ClusterCount, stats.ClusteredFiles, stats.UniqueFiles, stats.BatchCount)
+				if stats.InlineStage1 {
+					fmt.Fprintf(deps.Stderr, "tame: %d pattern cluster(s) covering %d files · %d unique (inline)\n",
+						stats.ClusterCount, stats.ClusteredFiles, stats.UniqueFiles)
+				} else {
+					fmt.Fprintf(deps.Stderr, "tame: %d pattern cluster(s) covering %d files · %d fast-track · %d unique (%d batch(es))\n",
+						stats.ClusterCount, stats.ClusteredFiles, stats.FastTrackFiles, stats.UniqueFiles, stats.BatchCount)
+				}
 			}
 			req.OnProgress = func(p llm.PlanProgress) {
 				if p.Message != "" {
@@ -612,8 +617,8 @@ func runUpdateCommand(ctx context.Context, deps Deps, checkOnly bool, force bool
 	if checkOnly {
 		checkFn := deps.CheckUpdate
 		if checkFn == nil {
-			checkFn = func(ctx context.Context, cur string, bypass bool) (*updater.CheckResult, error) {
-				return updater.CheckForUpdate(ctx, cur, updater.CheckOptions{BypassCache: bypass, ForceDevCheck: true})
+			checkFn = func(ctx context.Context, cur string, manual bool) (*updater.CheckResult, error) {
+				return updater.CheckForUpdate(ctx, cur, updater.CheckOptions{ForceDevCheck: true, IgnoreOptOut: true})
 			}
 		}
 		res, err := checkFn(ctx, deps.Version, true)
