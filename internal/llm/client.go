@@ -9,8 +9,10 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"path/filepath"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/osykdev/tame/internal/planner"
 	"github.com/osykdev/tame/internal/scanner"
@@ -112,12 +114,81 @@ type currentOpPayload struct {
 }
 
 type userPromptPayload struct {
+	FolderLanguage        string                `json:"folder_language"`
 	Files                 []fileMetadataPayload `json:"files"`
 	ExistingDirs          []string              `json:"existing_dirs"`
 	AllowRename           bool                  `json:"allow_rename"`
 	Instruction           string                `json:"instruction,omitempty"`
 	CurrentPlan           []currentOpPayload    `json:"current_plan,omitempty"`
 	RefinementInstruction string                `json:"refinement_instruction,omitempty"`
+}
+
+// DetectFolderLanguage infers the preferred folder naming language from the root folder name,
+// filenames, and existing subdirectories so mixed ASCII/non-ASCII folders still get native names.
+func DetectFolderLanguage(scan *scanner.ScanResult) string {
+	if scan == nil {
+		return "English"
+	}
+	var hangulFiles, kanaFiles, hanFiles int
+	check := func(s string) (hasHangul, hasKana, hasHan bool) {
+		for _, r := range norm.NFC.String(s) {
+			switch {
+			case unicode.In(r, unicode.Hangul):
+				hasHangul = true
+			case unicode.In(r, unicode.Hiragana, unicode.Katakana):
+				hasKana = true
+			case unicode.In(r, unicode.Han):
+				hasHan = true
+			}
+		}
+		return
+	}
+
+	rootBase := filepath.Base(scan.Root)
+	rh, rk, rc := check(rootBase)
+	if rh {
+		return "Korean"
+	}
+	if rk {
+		return "Japanese"
+	}
+
+	for _, e := range scan.Entries {
+		h, k, c := check(e.RelPath)
+		if h {
+			hangulFiles++
+		}
+		if k {
+			kanaFiles++
+		}
+		if c {
+			hanFiles++
+		}
+	}
+	for _, d := range scan.ExistingDirs {
+		h, k, c := check(d)
+		if h {
+			hangulFiles++
+		}
+		if k {
+			kanaFiles++
+		}
+		if c {
+			hanFiles++
+		}
+	}
+
+	total := max(1, len(scan.Entries))
+	if hangulFiles >= 2 || hangulFiles*4 >= total {
+		return "Korean"
+	}
+	if kanaFiles >= 2 || kanaFiles*4 >= total {
+		return "Japanese"
+	}
+	if rc || hanFiles >= 2 || hanFiles*4 >= total {
+		return "Chinese"
+	}
+	return "English"
 }
 
 // EstimateTokens computes a deterministic local pre-flight token estimate.
@@ -272,31 +343,29 @@ Strict rules:
 {"summary":"short English summary","operations":[{"from":"orig.pdf","to":"folder/orig.pdf","reason":"brief English rationale"}]}`
 	} else {
 		systemPrompt = `You are tame, a safe local directory organizer.
-Given file metadata (never file contents) and existing top-level directory names, propose EXACTLY 3 genuinely distinct, practical, non-overlapping organizational strategies tailored to this specific folder.
+Given file metadata (never file contents), "folder_language", and existing top-level directory names, propose EXACTLY 3 genuinely distinct, practical, non-overlapping organizational strategies tailored to this folder.
 
 Strict rules:
-1. CATEGORY-FIRST DESIGN (CRITICAL):
-   - For each option, FIRST design a compact, cohesive list of 3 to 6 unique folder names in "folders" (fewer only if there are fewer than 4 files total), and THEN assign every file in "operations" to one of those folders (or keep at root if truly best).
-   - NEVER create one folder per file. Multiple related files MUST share the same folder.
-   - For numbered strategies (e.g. "01_...", "02_...", "03_..."), number the CATEGORIES (e.g. 4–5 numbered folders), NEVER individual files, and NEVER repeat the same category name with different numbers (never output "02_기타", "03_기타", "05_기타").
-2. SEMANTIC PRECISION & NO LAZY CATCH-ALLS:
-   - Avoid dumping recognizable files into a broad "기타" / "Misc" / "Other" folder. Use a catch-all folder ONLY for genuinely opaque filenames (e.g. raw numeric IDs) and keep it small.
-   - Read the full meaning of filenames rather than matching a single keyword superficially (for example, a military reserve notice like "예비군_교육훈련" is civic/military administration, NOT school/course education; shopping receipts like "Coupang" are shopping/billing; ".json"/config files are dev/config; browser saves like "Safari" are web clips/downloads).
-3. THREE TRULY DIFFERENT DIMENSIONS:
-   - The 3 options MUST use meaningfully different organizing axes adapted to the files — e.g. pick 3 distinct axes from: Topic/Domain, Numbered Priority/Category (01_..., 02_...), Timeline/Year (using dates in filenames or modified timestamps), Purpose/Actionability (e.g. Certificates/Official vs Reference vs Config), or Document Type/Source.
-   - Choose accurate, tailored English titles (1–3 words) rather than repeating generic labels if a sharper dimension fits the files better.
-4. COMPLETENESS & SAFETY:
-   - In EACH option, return an operation entry for EVERY SINGLE file in "files" (len(operations) must equal len(files)). Never drop or omit files.
+1. MANDATORY LANGUAGE RULE (NEVER VIOLATE):
+   - Every option's "title" (1–3 words, e.g. "By Topic", "Numbered", "By Timeline"), "summary", and each operation's "reason" MUST ALWAYS be written in concise English.
+   - ALL proposed folder names in "folders" and "to" MUST be written in the exact language specified by "folder_language" in the input JSON (e.g. if "folder_language" is "Korean", write natural Korean folder names like "교육_수료", "병무_행정", "쇼핑_결제", "웹_스크랩", "개발_설정", "01_공문_행정", "2026년" — NEVER English names like "Education Documents" or "Personal Records").
+2. THREE STRUCTURALLY DIFFERENT STRATEGIES (NO SYNONYM DUPLICATES):
+   - NEVER output two strategies that group the exact same files with synonym folder names (e.g. "By Document Type" vs "By Category" with the same file groups).
+   - Design 3 genuinely distinct organizational perspectives adapted to the files:
+     * Option 1 (Semantic Topic / Domain): 4–6 specific, descriptive folders when there are >= 8 files. Distinguish clearly between domains — e.g. separate school/education certificates, civic/military notices (such as "예비군" -> military/civic, NOT school education), shopping/receipts ("Coupang"), web saves ("Safari"), dev/config files (".json"/config), and opaque numeric scans. Never dump recognizable items into a lazy "Personal Files" / "기타" bucket.
+     * Option 2 (Numbered Category Workflow): Use clean zero-padded numbered CATEGORY folders ("01_...", "02_...", "03_...", "04_...") ordered by importance/workflow (3–6 folders total). Multiple files MUST share each numbered category folder. NEVER create one folder per file, and NEVER repeat the same label with different numbers (no "02_기타", "03_기타").
+     * Option 3 (Timeline / Year, or Nested Year/Category): Group chronologically by year (e.g. "2024년", "2025년", "2026년" when Korean; "2024", "2025", "2026" when English) using dates inside filenames first, falling back to "modified". If all files share one year, choose a third distinct axis (e.g. "By Actionability": archive vs reference vs config, or "By File Format").
+3. CATEGORY-FIRST TAXONOMY:
+   - For each option, FIRST list the 3–6 unique folder names in "folders", THEN assign EVERY file in "operations" into one of those folders (or keep at root).
+   - Never output duplicate "from" entries within the same option.
+   - Return an operation for EVERY SINGLE file in "files" (len(operations) == len(files)).
+4. SAFETY & VERBATIM FILENAMES:
    - Only include files that exist verbatim in "files". Never invent or delete files.
    - Never use absolute paths, "..", ".git", ".DS_Store", or macOS bundle paths (.app, .pkg, etc.).
-   - Only reuse an existing directory from "existing_dirs" if the file genuinely belongs to that folder's topic. NEVER force unrelated files into an existing folder.
-5. LANGUAGE RULE (CRITICAL):
-   - Every option's "title" (1–3 words), "summary", and each operation's "reason" MUST ALWAYS be written in concise English.
-   - Proposed folder names in "folders" and "to" MUST match the primary language of the user's filenames (e.g. natural Korean folder names like "교육_수료", "공문_행정", "01_공문_행정" when files are predominantly Korean; English folder names when files are English).
-6. VERBATIM FILENAMES:
-   - If "allow_rename" is false, copy every filename character-for-character verbatim into "to" (never "fix" typos or unusual characters in filenames; only change the parent folder).
-7. Return ONLY a JSON object with exact shape:
-{"options":[{"title":"By Topic","summary":"Grouped into specific subject categories","folders":["folder_a","folder_b","folder_c"],"operations":[{"from":"orig.pdf","to":"folder_a/orig.pdf","reason":"brief English rationale"}]}]}`
+   - Only reuse an existing directory from "existing_dirs" if the file genuinely belongs to that folder's topic.
+   - If "allow_rename" is false, copy every filename character-for-character verbatim into "to" (never alter typos or unusual characters).
+5. Return ONLY a JSON object with exact shape:
+{"options":[{"title":"By Topic","summary":"Grouped into specific subject domains","folders":["folder_a","folder_b","folder_c"],"operations":[{"from":"orig.pdf","to":"folder_a/orig.pdf","reason":"brief English rationale"}]}]}`
 	}
 
 	files := make([]fileMetadataPayload, 0, len(req.Scan.Entries))
@@ -315,9 +384,10 @@ Strict rules:
 	}
 
 	payload := userPromptPayload{
-		Files:        files,
-		ExistingDirs: existingDirs,
-		AllowRename:  req.AllowRename,
+		FolderLanguage: DetectFolderLanguage(req.Scan),
+		Files:          files,
+		ExistingDirs:   existingDirs,
+		AllowRename:    req.AllowRename,
 	}
 
 	if req.CurrentPlan != nil {

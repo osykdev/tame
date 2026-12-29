@@ -278,3 +278,23 @@ func TestBuildPlansFiltersDegenerateOneFolderPerFilePlan(t *testing.T) {
 		t.Fatalf("expected degenerate 1-folder-per-file plan to be filtered out, got %+v", plans)
 	}
 }
+
+func TestBuildPlansDropsSynonymDuplicatePartitionButKeepsNumberedVariant(t *testing.T) {
+	root := t.TempDir()
+	writeFixture(t, filepath.Join(root, "a.pdf"))
+	writeFixture(t, filepath.Join(root, "b.pdf"))
+	scan, _ := scanner.Scan(root, scanner.Options{})
+
+	plans := BuildPlans(scan, "", []PlanInput{
+		{Title: "By Document Type", Summary: "a", Operations: []RawOperation{{From: "a.pdf", To: "Education/a.pdf"}, {From: "b.pdf", To: "Finance/b.pdf"}}},
+		{Title: "By Category", Summary: "synonym", Operations: []RawOperation{{From: "a.pdf", To: "Academic/a.pdf"}, {From: "b.pdf", To: "Billing/b.pdf"}}},
+		{Title: "Numbered", Summary: "numbered", Operations: []RawOperation{{From: "a.pdf", To: "01_Education/a.pdf"}, {From: "b.pdf", To: "02_Finance/b.pdf"}}},
+	}, DefaultOptions())
+
+	if len(plans) != 2 {
+		t.Fatalf("expected synonym duplicate removed while keeping numbered variant (2 plans), got %d", len(plans))
+	}
+	if plans[0].Title != "By Document Type" || plans[1].Title != "Numbered" {
+		t.Errorf("unexpected remaining plans: %s, %s", plans[0].Title, plans[1].Title)
+	}
+}

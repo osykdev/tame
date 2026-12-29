@@ -75,10 +75,12 @@ type PlanInput struct {
 	Operations []RawOperation
 }
 
-// BuildPlans validates multiple candidate strategies, drops structurally duplicate plans,
-// and filters out degenerate one-folder-per-file plans when healthier strategies exist.
+// BuildPlans validates multiple candidate strategies, drops structurally duplicate
+// or synonym-identical partition plans, and filters out degenerate one-folder-per-file plans
+// when healthier strategies exist.
 func BuildPlans(scan *scanner.ScanResult, prompt string, inputs []PlanInput, opts Options) []*Plan {
 	seenSig := make(map[string]bool, len(inputs))
+	seenPartition := make(map[string]bool, len(inputs))
 	candidates := make([]*Plan, 0, len(inputs))
 
 	for _, in := range inputs {
@@ -93,7 +95,13 @@ func BuildPlans(scan *scanner.ScanResult, prompt string, inputs []PlanInput, opt
 		if seenSig[sig] {
 			continue
 		}
+		// Reject synonym-only duplicates (identical file clustering + identical naming style).
+		partSig := partitionSignature(p, opts.CaseInsensitive)
+		if seenPartition[partSig] {
+			continue
+		}
 		seenSig[sig] = true
+		seenPartition[partSig] = true
 		candidates = append(candidates, p)
 	}
 
@@ -155,6 +163,43 @@ func planSignature(p *Plan, caseInsensitive bool) string {
 		b.WriteByte('\n')
 	}
 	return b.String()
+}
+
+// partitionSignature canonically encodes which files are grouped together plus whether
+// folders use numbered prefixes (e.g. 01_...) or nested depth, catching synonym-only duplicates.
+func partitionSignature(p *Plan, caseInsensitive bool) string {
+	groups := make(map[string][]string)
+	numbered := false
+	nested := false
+	for _, op := range p.Operations {
+		d := NormalizeKey(DestDir(op.To), caseInsensitive)
+		if hasNumberedPrefix(d) {
+			numbered = true
+		}
+		if strings.Contains(d, "/") {
+			nested = true
+		}
+		groups[d] = append(groups[d], NormalizeKey(op.From, caseInsensitive))
+	}
+
+	clusters := make([]string, 0, len(groups))
+	for _, members := range groups {
+		sort.Strings(members)
+		clusters = append(clusters, strings.Join(members, ","))
+	}
+	sort.Strings(clusters)
+	return fmt.Sprintf("num=%t|nest=%t|%s", numbered, nested, strings.Join(clusters, ";"))
+}
+
+func hasNumberedPrefix(dir string) bool {
+	if len(dir) < 2 || dir[0] < '0' || dir[0] > '9' {
+		return false
+	}
+	i := 0
+	for i < len(dir) && dir[i] >= '0' && dir[i] <= '9' {
+		i++
+	}
+	return i < len(dir) && (dir[i] == '_' || dir[i] == '-' || dir[i] == '.' || dir[i] == ' ')
 }
 
 // TreeGroup groups operations by destination directory for tree display.

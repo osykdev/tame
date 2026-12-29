@@ -19,6 +19,7 @@ import (
 	"github.com/osykdev/tame/internal/scanner"
 	"github.com/osykdev/tame/internal/tui"
 	"github.com/spf13/cobra"
+	"golang.org/x/text/unicode/norm"
 )
 
 // Deps allows injecting I/O streams, paths, and providers for testing.
@@ -556,7 +557,7 @@ func printPlanText(w io.Writer, plan *planner.Plan) {
 	}
 	groups := planner.GroupByDestDir(plan)
 	for _, g := range groups {
-		label := g.Dir + "/"
+		label := norm.NFC.String(g.Dir) + "/"
 		if g.Dir == "." {
 			label = "./"
 		}
@@ -569,15 +570,15 @@ func printPlanText(w io.Writer, plan *planner.Plan) {
 			case planner.StatusNoOp:
 				tag = "[·]"
 			}
-			line := fmt.Sprintf("  %s %s -> %s", tag, op.From, op.To)
+			line := fmt.Sprintf("  %s %s -> %s", tag, norm.NFC.String(op.From), norm.NFC.String(op.To))
 			if op.Warning != "" {
-				line += fmt.Sprintf("  (%s)", op.Warning)
+				line += fmt.Sprintf("  (%s)", norm.NFC.String(op.Warning))
 			}
 			fmt.Fprintln(w, line)
 		}
 	}
 	for _, warn := range plan.Warnings {
-		fmt.Fprintf(w, "\nwarning: %s\n", warn)
+		fmt.Fprintf(w, "\nwarning: %s\n", norm.NFC.String(warn))
 	}
 }
 
