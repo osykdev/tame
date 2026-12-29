@@ -1,0 +1,156 @@
+package llm
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/osykdev/tame/internal/planner"
+	"github.com/osykdev/tame/internal/scanner"
+)
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+func jsonResponse(status int, body any) *http.Response {
+	var raw []byte
+	switch v := body.(type) {
+	case string:
+		raw = []byte(v)
+	default:
+		raw, _ = json.Marshal(v)
+	}
+	return &http.Response{
+		StatusCode: status,
+		Header:     http.Header{"Content-Type": []string{"application/json"}},
+		Body:       io.NopCloser(bytes.NewReader(raw)),
+	}
+}
+
+func sampleScan() *scanner.ScanResult {
+	return &scanner.ScanResult{
+		Root: "/tmp/demo",
+		Entries: []scanner.FileEntry{
+			{RelPath: "receipt.pdf", Name: "receipt.pdf", Ext: ".pdf", SizeBytes: 1200, ModTime: time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)},
+			{RelPath: "spec.md", Name: "spec.md", Ext: ".md", SizeBytes: 800, ModTime: time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC)},
+		},
+		ExistingDirs: []string{"docs"},
+	}
+}
+
+func TestOpenAICompatStructuredSuccessAndEstimate(t *testing.T) {
+	var authHeader string
+	client := NewOpenAICompatClient("https://mock.local/v1", "gpt-4o-mini", "sk-test-key")
+	client.HTTPClient = &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			authHeader = r.Header.Get("Authorization")
+			if !strings.HasSuffix(r.URL.Path, "/chat/completions") {
+				t.Errorf("unexpected path %s", r.URL.Path)
+			}
+			return jsonResponse(http.StatusOK, map[string]any{
+				"model": "gpt-4o-mini",
+				"choices": []map[string]any{
+					{
+						"message": map[string]any{
+							"content": `{"summary":"Grouped receipts and docs","operations":[{"from":"receipt.pdf","to":"finance/receipt.pdf","reason":"financial receipt"},{"from":"spec.md","to":"docs/spec.md","reason":"reuse existing docs folder"}]}`,
+						},
+					},
+				},
+			}), nil
+		}),
+	}
+
+	req := PlanRequest{Scan: sampleScan(), Prompt: "group cleanly"}
+	est := client.EstimateTokens(req)
+	if est <= 150 {
+		t.Fatalf("expected realistic token estimate > 150, got %d", est)
+	}
+
+	resp, err := client.Plan(context.Background(), req)
+	if err != nil {
+		t.Fatalf("Plan failed: %v", err)
+	}
+	if authHeader != "Bearer sk-test-key" {
+		t.Errorf("unexpected auth header %q", authHeader)
+	}
+	if len(resp.Operations) != 2 || resp.Operations[0].To != "finance/receipt.pdf" {
+		t.Fatalf("unexpected operations: %+v", resp.Operations)
+	}
+}
+
+func TestOpenAICompatFallbackFromJSONSchemaToMarkdownFence(t *testing.T) {
+	var attempts int32
+	client := NewOpenAICompatClient("http://localhost:11434/v1", "qwen2.5:7b", "")
+	client.HTTPClient = &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			n := atomic.AddInt32(&attempts, 1)
+			if n == 1 {
+				return jsonResponse(http.StatusBadRequest, `{"error":{"message":"json_schema not supported"}}`), nil
+			}
+			return jsonResponse(http.StatusOK, map[string]any{
+				"model": "qwen2.5:7b",
+				"choices": []map[string]any{
+					{
+						"message": map[string]any{
+							"content": "```json\n{\"summary\":\"ok\",\"operations\":[{\"from\":\"receipt.pdf\",\"to\":\"receipts/receipt.pdf\",\"reason\":\"pdf\"}]}\n```",
+						},
+					},
+				},
+			}), nil
+		}),
+	}
+
+	resp, err := client.Plan(context.Background(), PlanRequest{Scan: sampleScan()})
+	if err != nil {
+		t.Fatalf("Plan fallback failed: %v", err)
+	}
+	if atomic.LoadInt32(&attempts) != 2 {
+		t.Errorf("expected 2 attempts (fallback), got %d", attempts)
+	}
+	if len(resp.Operations) != 1 || resp.Operations[0].To != "receipts/receipt.pdf" {
+		t.Fatalf("unexpected fallback ops: %+v", resp.Operations)
+	}
+}
+
+func TestRefinementPromptIncludesCurrentPlan(t *testing.T) {
+	var seenBody string
+	client := NewOpenAICompatClient("https://mock.local/v1", "gpt-4o-mini", "sk-1")
+	client.HTTPClient = &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			b, _ := io.ReadAll(r.Body)
+			seenBody = string(b)
+			return jsonResponse(http.StatusOK, map[string]any{
+				"model": "gpt-4o-mini",
+				"choices": []map[string]any{
+					{"message": map[string]any{"content": `{"summary":"refined","operations":[{"from":"receipt.pdf","to":"finance/receipt.pdf","reason":"merged"}]}`}},
+				},
+			}), nil
+		}),
+	}
+
+	currPlan := &planner.Plan{
+		Operations: []planner.Operation{
+			{From: "receipt.pdf", To: "taxes/receipt.pdf", Selected: true, UserEdited: true},
+		},
+	}
+	_, err := client.Plan(context.Background(), PlanRequest{
+		Scan:        sampleScan(),
+		Prompt:      "merge into finance",
+		CurrentPlan: currPlan,
+	})
+	if err != nil {
+		t.Fatalf("Plan refinement failed: %v", err)
+	}
+	if !strings.Contains(seenBody, "current_plan") || !strings.Contains(seenBody, "refinement_instruction") || !strings.Contains(seenBody, "user_edited") {
+		t.Fatalf("expected refinement fields in request body, got: %s", seenBody)
+	}
+}
