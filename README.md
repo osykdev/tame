@@ -24,6 +24,7 @@ Rule-based organizers work great for *"put every `.png` into `Images/`"*, but br
 - **Metadata-only & cost-transparent**: Shows file count, active model, and estimated tokens before any API call.
 - **BYOK + Local-first**: One OpenAI-compatible HTTP client works with **OpenAI** (`gpt-6-luna`, `gpt-6.2-sol`), **Google Gemini** (`gemini-3.8-flash`), **Ollama** (`qwen3.5:9b`, `gemma4:12b`), and **OpenRouter** — with live `/models` discovery, automatic fixed-temperature compatibility, and `json_schema` → `json_object` fallback for local models.
 - **3 Distinct Organization Strategies**: Proposes 3 non-overlapping folder structures per run (e.g., *By Topic*, *Numbered*, *By Timeline*) adapted to your files — flip through them instantly with `←`/`→` while keeping `Before` synchronized.
+- **Built for Massive Folders (up to 5,000+ files)**: Above 80 files, `tame` automatically switches to a hybrid engine — deterministic local pattern clustering (collapsing repetitive screenshots, photos, and timestamped exports) + 2-stage taxonomy design & parallel integer-ID batch classification — keeping 3 strategies, live batch progress, and O(1) TUI scrolling even on multi-thousand-file dumps.
 - **Split-pane Before | After TUI**: Side-by-side preview (with responsive tabbed fallback under 100 columns), `Space` per-file/per-folder staging toggles, **`e` inline destination editing** with live validation, and **`r` natural-language re-planning** that preserves your manual edits.
 - **Transactional JSON journal & `tame undo`**: Every move is flushed incrementally to `~/.local/state/tame/history/<tx-id>.json`. `tame undo` runs all-or-nothing pre-checks, restores files in reverse order, and removes newly created empty folders without ever overwriting existing files.
 - **Filesystem & macOS hardening**: Blocks path traversal (`..`), detects Unicode NFD/NFC and case-insensitive APFS collisions, never follows symlinks, and completely protects `.git`, `.DS_Store`, hidden files (by default), and macOS bundles (`.app`, `.pkg`, `.xcodeproj`, etc.).
@@ -152,7 +153,7 @@ tame ~/Downloads --yes --option 2   # applies option 2
 tame ~/Downloads --recursive        # include subdirectories
 tame ~/Downloads --rename           # allow filename renaming in addition to folder moves
 tame ~/Downloads --include-hidden   # include dotfiles (.git & .DS_Store remain always protected)
-tame ~/Downloads --max-files 1000   # override default 500-file safety cap
+tame ~/Downloads --max-files 10000  # override default 5,000-file safety cap
 ```
 
 ---

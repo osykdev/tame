@@ -73,6 +73,7 @@ type PlanInput struct {
 	Title      string
 	Summary    string
 	Operations []RawOperation
+	Warnings   []string
 }
 
 // BuildPlans validates multiple candidate strategies, drops structurally duplicate
@@ -85,6 +86,9 @@ func BuildPlans(scan *scanner.ScanResult, prompt string, inputs []PlanInput, opt
 
 	for _, in := range inputs {
 		p := BuildPlan(scan, in.Summary, prompt, in.Operations, opts)
+		if len(in.Warnings) > 0 {
+			p.Warnings = append(p.Warnings, in.Warnings...)
+		}
 		title := strings.TrimSpace(in.Title)
 		if title == "" {
 			title = fmt.Sprintf("Option %d", len(candidates)+1)

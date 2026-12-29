@@ -98,6 +98,11 @@ type planElapsedTickMsg struct {
 	reqID int
 }
 
+type planProgressMsg struct {
+	reqID    int
+	progress llm.PlanProgress
+}
+
 type applyDoneMsg struct {
 	tx  *history.Transaction
 	err error
@@ -126,6 +131,7 @@ type Model struct {
 	input   textinput.Model
 
 	scan             *scanner.ScanResult
+	largeStats       llm.LargePlanStats
 	plans            []*planner.Plan
 	activePlanIdx    int
 	plan             *planner.Plan
@@ -138,12 +144,13 @@ type Model struct {
 	statusMsg        string
 	statusIsErr      bool
 
-	// Active LLM planning cancellation & elapsed timer
-	planReqID     int
-	planCancel    context.CancelFunc
-	planIsRefine  bool
-	planStartedAt time.Time
-	planElapsed   int
+	// Active LLM planning cancellation, progress streaming & elapsed timer
+	planReqID      int
+	planCancel     context.CancelFunc
+	planProgressCh chan llm.PlanProgress
+	planIsRefine   bool
+	planStartedAt  time.Time
+	planElapsed    int
 
 	// Launcher / onboarding state
 	cfg              *config.Config
@@ -163,6 +170,9 @@ type Model struct {
 	mode            reviewMode
 	collapsedByPlan map[int]map[string]bool
 	collapsed       map[string]bool
+	opByID          map[string]*planner.Operation
+	opByFrom        map[string]*planner.Operation
+	folderCounts    map[string]int
 	afterRows       []treeRow
 	afterCursor     int
 	afterOffset     int
@@ -281,14 +291,29 @@ func planElapsedTickCmd(reqID int) tea.Cmd {
 	})
 }
 
+func waitPlanProgressCmd(reqID int, ch <-chan llm.PlanProgress) tea.Cmd {
+	if ch == nil {
+		return nil
+	}
+	return func() tea.Msg {
+		p, ok := <-ch
+		if !ok {
+			return nil
+		}
+		return planProgressMsg{reqID: reqID, progress: p}
+	}
+}
+
 func (m *Model) startPlanning(prompt string, isRefine bool, label string) tea.Cmd {
 	if m.planCancel != nil {
 		m.planCancel()
 	}
 	ctx, cancel := context.WithCancel(context.Background())
+	progressCh := make(chan llm.PlanProgress, 32)
 	m.planReqID++
 	reqID := m.planReqID
 	m.planCancel = cancel
+	m.planProgressCh = progressCh
 	m.planIsRefine = isRefine
 	m.planStartedAt = time.Now()
 	m.planElapsed = 0
@@ -298,15 +323,16 @@ func (m *Model) startPlanning(prompt string, isRefine bool, label string) tea.Cm
 	return tea.Batch(
 		m.spinner.Tick,
 		planElapsedTickCmd(reqID),
-		m.planCmdWithContext(ctx, reqID, prompt, isRefine),
+		waitPlanProgressCmd(reqID, progressCh),
+		m.planCmdWithContext(ctx, reqID, prompt, isRefine, progressCh),
 	)
 }
 
 func (m Model) planCmd(prompt string, isRefine bool) tea.Cmd {
-	return m.planCmdWithContext(context.Background(), m.planReqID, prompt, isRefine)
+	return m.planCmdWithContext(context.Background(), m.planReqID, prompt, isRefine, nil)
 }
 
-func (m Model) planCmdWithContext(ctx context.Context, reqID int, prompt string, isRefine bool) tea.Cmd {
+func (m Model) planCmdWithContext(ctx context.Context, reqID int, prompt string, isRefine bool, progressCh chan llm.PlanProgress) tea.Cmd {
 	req := llm.PlanRequest{
 		Scan:        m.scan,
 		Prompt:      prompt,
@@ -315,8 +341,19 @@ func (m Model) planCmdWithContext(ctx context.Context, reqID int, prompt string,
 	if isRefine {
 		req.CurrentPlan = m.plan
 	}
+	if progressCh != nil {
+		req.OnProgress = func(p llm.PlanProgress) {
+			select {
+			case progressCh <- p:
+			default:
+			}
+		}
+	}
 	provider := m.opts.Provider
 	return func() tea.Msg {
+		if progressCh != nil {
+			defer close(progressCh)
+		}
 		resp, err := provider.Plan(ctx, req)
 		return planDoneMsg{reqID: reqID, resp: resp, isRefine: isRefine, usedInput: prompt, err: err}
 	}
@@ -384,6 +421,15 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 
+	case planProgressMsg:
+		if m.state == StatePlanning && msg.reqID == m.planReqID {
+			if msg.progress.Message != "" {
+				m.planningLabel = msg.progress.Message
+			}
+			return m, waitPlanProgressCmd(msg.reqID, m.planProgressCh)
+		}
+		return m, nil
+
 	case spinner.TickMsg:
 		if m.state == StateScanning || m.state == StatePlanning || m.state == StateApplying || (m.state == StateSetup && m.setup.loadingModels) {
 			var cmd tea.Cmd
@@ -404,6 +450,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.statusMsg = "No eligible files found to organize."
 			return m, nil
 		}
+		m.largeStats = llm.LargeFolderPlanInfo(m.scan, m.opts.PlanOpts.AllowRename)
 		m.estimatedTokens = m.opts.Provider.EstimateTokens(llm.PlanRequest{
 			Scan:        m.scan,
 			Prompt:      m.opts.Prompt,
@@ -453,6 +500,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 						Title:      opt.Title,
 						Summary:    opt.Summary,
 						Operations: opt.Operations,
+						Warnings:   opt.Warnings,
 					})
 				}
 			} else {
@@ -465,7 +513,17 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.plans = planner.BuildPlans(m.scan, msg.usedInput, inputs, m.opts.PlanOpts)
 			m.activePlanIdx = 0
 			m.plan = m.plans[0]
-			m.collapsedByPlan = map[int]map[string]bool{0: {}}
+			m.collapsedByPlan = make(map[int]map[string]bool, len(m.plans))
+			defaultCollapse := len(m.plan.Operations) > largePlanAutoCollapseThreshold
+			for i, p := range m.plans {
+				cm := make(map[string]bool)
+				if defaultCollapse {
+					for _, g := range planner.GroupByDestDir(p) {
+						cm[g.Dir] = true
+					}
+				}
+				m.collapsedByPlan[i] = cm
+			}
 			m.collapsed = m.collapsedByPlan[0]
 			m.statusMsg = ""
 			m.statusIsErr = false
@@ -668,7 +726,9 @@ func (m *Model) resetToHome() {
 		m.planCancel = nil
 	}
 	m.planReqID++
+	m.planProgressCh = nil
 	m.scan = nil
+	m.largeStats = llm.LargePlanStats{}
 	m.plans = nil
 	m.activePlanIdx = 0
 	m.plan = nil
@@ -677,6 +737,9 @@ func (m *Model) resetToHome() {
 	m.editingPreflight = false
 	m.collapsedByPlan = make(map[int]map[string]bool)
 	m.collapsed = make(map[string]bool)
+	m.opByID = nil
+	m.opByFrom = nil
+	m.folderCounts = nil
 	m.afterRows = nil
 	m.afterCursor = 0
 	m.afterOffset = 0
@@ -700,6 +763,15 @@ func (m Model) viewPreflight() string {
 		fmt.Sprintf("Provider / Model : %s", m.opts.EndpointLabel),
 		fmt.Sprintf("Privacy mode     : metadata only (file contents are never read or sent)"),
 		fmt.Sprintf("Estimated tokens : ~%d tokens", m.estimatedTokens),
+	}
+	if m.largeStats.IsLarge {
+		if m.largeStats.ClusterCount > 0 {
+			lines = append(lines, fmt.Sprintf("Large-folder mode: %d pattern clusters (%d files) · %d unique (%d batch(es))",
+				m.largeStats.ClusterCount, m.largeStats.ClusteredFiles, m.largeStats.UniqueFiles, m.largeStats.BatchCount))
+		} else {
+			lines = append(lines, fmt.Sprintf("Large-folder mode: %d unique files (%d parallel batch(es))",
+				m.largeStats.UniqueFiles, m.largeStats.BatchCount))
+		}
 	}
 	if m.opts.Prompt != "" {
 		lines = append(lines, fmt.Sprintf("Instruction      : %q", m.opts.Prompt))

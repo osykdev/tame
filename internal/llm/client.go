@@ -19,16 +19,27 @@ import (
 	"golang.org/x/text/unicode/norm"
 )
 
+// PlanProgress reports live stage and batch progress during large-folder planning.
+type PlanProgress struct {
+	Stage            string // "taxonomy" or "classify"
+	Message          string
+	CompletedBatches int
+	TotalBatches     int
+	ClassifiedFiles  int
+	TotalUniqueFiles int
+}
+
 // PlanRequest holds all metadata and instructions sent to the LLM provider.
 type PlanRequest struct {
 	Scan        *scanner.ScanResult
 	Prompt      string
 	AllowRename bool
 	CurrentPlan *planner.Plan // Non-nil when refining an existing plan (TUI `r`).
+	OnProgress  func(PlanProgress)
 }
 
-// LargeFolderSinglePlanThreshold switches initial planning from 3 strategies to 1 focused
-// strategy when a directory has many files, avoiding output-token truncation and latency spikes.
+// LargeFolderSinglePlanThreshold switches from the single-call path to the hybrid
+// 2-stage clustering + parallel integer-ID classification pipeline.
 const LargeFolderSinglePlanThreshold = 80
 
 // PlanOption represents one distinct organizational strategy returned by the LLM.
@@ -37,6 +48,7 @@ type PlanOption struct {
 	Summary    string                 `json:"summary"`
 	Folders    []string               `json:"folders,omitempty"`
 	Operations []planner.RawOperation `json:"operations"`
+	Warnings   []string               `json:"warnings,omitempty"`
 }
 
 // PlanResponse is the parsed raw response returned by an LLM provider.
@@ -215,7 +227,10 @@ func DetectFolderLanguage(scan *scanner.ScanResult) string {
 
 // EstimateTokens computes a deterministic local pre-flight token estimate.
 func (c *OpenAICompatClient) EstimateTokens(req PlanRequest) int {
-	singleMode := req.CurrentPlan != nil || (req.Scan != nil && len(req.Scan.Entries) > LargeFolderSinglePlanThreshold)
+	if req.Scan != nil && len(req.Scan.Entries) > LargeFolderSinglePlanThreshold {
+		return estimateLargePlanTokens(req)
+	}
+	singleMode := req.CurrentPlan != nil
 	msgs := buildMessagesWithMode(req, singleMode)
 	raw, _ := json.Marshal(msgs)
 	// Roughly 4 bytes per token plus framing overhead (higher for initial 3-option schema).
@@ -227,7 +242,7 @@ func (c *OpenAICompatClient) EstimateTokens(req PlanRequest) int {
 }
 
 // Plan calls the OpenAI-compatible chat completions API with structured JSON outputs
-// and automatic graceful fallback for local servers (e.g. Ollama) and large-folder truncation.
+// and automatic graceful fallback for local servers (e.g. Ollama) and large-folder pipelines.
 func (c *OpenAICompatClient) Plan(ctx context.Context, req PlanRequest) (*PlanResponse, error) {
 	if req.Scan == nil || len(req.Scan.Entries) == 0 {
 		return &PlanResponse{
@@ -237,7 +252,11 @@ func (c *OpenAICompatClient) Plan(ctx context.Context, req PlanRequest) (*PlanRe
 		}, nil
 	}
 
-	singleMode := req.CurrentPlan != nil || len(req.Scan.Entries) > LargeFolderSinglePlanThreshold
+	if len(req.Scan.Entries) > LargeFolderSinglePlanThreshold {
+		return c.planLarge(ctx, req)
+	}
+
+	singleMode := req.CurrentPlan != nil
 	resp, truncated, err := c.planOnce(ctx, req, singleMode)
 	if err != nil && truncated && !singleMode {
 		// Multi-option response hit finish_reason="length": retry once cleanly with 1 focused strategy.

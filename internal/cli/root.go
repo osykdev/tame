@@ -10,6 +10,7 @@ import (
 	"os"
 	"strings"
 	"text/tabwriter"
+	"time"
 
 	"github.com/osykdev/tame/internal/config"
 	"github.com/osykdev/tame/internal/executor"
@@ -218,7 +219,7 @@ Before/After changes interactively, applies moves atomically, and guarantees und
 	rootCmd.Flags().BoolVar(&yes, "yes", false, "Skip interactive confirmation and apply plan directly")
 	rootCmd.Flags().BoolVar(&jsonOut, "json", false, "Output machine-readable JSON")
 	rootCmd.Flags().IntVar(&optionIdx, "option", 1, "Strategy option number to apply in --yes mode (1-3)")
-	rootCmd.Flags().IntVar(&maxFiles, "max-files", 0, "Override maximum eligible files cap (default: 500)")
+	rootCmd.Flags().IntVar(&maxFiles, "max-files", 0, "Override maximum eligible files cap (default: 5000)")
 	rootCmd.Flags().StringVar(&modelOverride, "model", "", "Override LLM model for this run")
 	rootCmd.Flags().StringVar(&urlOverride, "base-url", "", "Override OpenAI-compatible API base URL for this run")
 
@@ -274,6 +275,17 @@ func runHeadless(
 	estTokens := provider.EstimateTokens(req)
 	if !jsonOut {
 		fmt.Fprintf(deps.Stderr, "tame: %d files · %s · ~%d tokens (metadata only)\n", len(scan.Entries), cfg.DisplayEndpoint(), estTokens)
+		if stats := llm.LargeFolderPlanInfo(scan, planOpts.AllowRename); stats.IsLarge {
+			if stats.ClusterCount > 0 {
+				fmt.Fprintf(deps.Stderr, "tame: large-folder mode (%d pattern clusters covering %d files · %d unique in %d batch(es))\n",
+					stats.ClusterCount, stats.ClusteredFiles, stats.UniqueFiles, stats.BatchCount)
+			}
+			req.OnProgress = func(p llm.PlanProgress) {
+				if p.Message != "" {
+					fmt.Fprintf(deps.Stderr, "tame: %s\n", p.Message)
+				}
+			}
+		}
 	}
 
 	resp, err := provider.Plan(ctx, req)
@@ -288,6 +300,7 @@ func runHeadless(
 				Title:      opt.Title,
 				Summary:    opt.Summary,
 				Operations: opt.Operations,
+				Warnings:   opt.Warnings,
 			})
 		}
 	} else {
@@ -626,8 +639,9 @@ func runUpdateCommand(ctx context.Context, deps Deps, checkOnly bool, force bool
 		}
 	}
 
-	fmt.Fprintf(deps.Stderr, "Checking for tame updates (current: %s)...\n", deps.Version)
-	out, err := performFn(ctx, deps.Version, force, deps.Stdout, deps.Stderr)
+	stopSpinner := startInlineSpinner(deps.Stderr, "Upgrading tame...")
+	out, err := performFn(ctx, deps.Version, force, io.Discard, io.Discard)
+	stopSpinner()
 	if err != nil {
 		return err
 	}
@@ -635,8 +649,56 @@ func runUpdateCommand(ctx context.Context, deps Deps, checkOnly bool, force bool
 		fmt.Fprintf(deps.Stdout, "✓ tame %s is already up to date.\n", out.PreviousVersion)
 		return nil
 	}
-	fmt.Fprintf(deps.Stdout, "✓ Updated tame %s → %s (%s)\n", out.PreviousVersion, out.NewVersion, out.Method)
+	if isTerminalWriter(deps.Stdout) {
+		fmt.Fprintf(deps.Stdout, "\033[32m✓\033[0m Complete (tame %s → %s)\n", out.PreviousVersion, out.NewVersion)
+	} else {
+		fmt.Fprintf(deps.Stdout, "✓ Complete (tame %s → %s)\n", out.PreviousVersion, out.NewVersion)
+	}
 	return nil
+}
+
+func isTerminalWriter(w io.Writer) bool {
+	f, ok := w.(*os.File)
+	if !ok {
+		return false
+	}
+	fi, err := f.Stat()
+	if err != nil {
+		return false
+	}
+	return fi.Mode()&os.ModeCharDevice != 0
+}
+
+func startInlineSpinner(w io.Writer, label string) func() {
+	if !isTerminalWriter(w) {
+		return func() {}
+	}
+	frames := []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
+	done := make(chan struct{})
+	stopped := make(chan struct{})
+
+	go func() {
+		defer close(stopped)
+		ticker := time.NewTicker(80 * time.Millisecond)
+		defer ticker.Stop()
+		i := 0
+		fmt.Fprintf(w, "\r\033[2K\033[38;5;75m%s\033[0m %s", frames[0], label)
+		for {
+			select {
+			case <-done:
+				fmt.Fprint(w, "\r\033[2K")
+				return
+			case <-ticker.C:
+				i = (i + 1) % len(frames)
+				fmt.Fprintf(w, "\r\033[2K\033[38;5;75m%s\033[0m %s", frames[i], label)
+			}
+		}
+	}()
+
+	return func() {
+		close(done)
+		<-stopped
+	}
 }
 
 func newVersionCmd(deps Deps) *cobra.Command {

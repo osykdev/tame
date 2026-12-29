@@ -12,6 +12,8 @@ import (
 	"github.com/osykdev/tame/internal/planner"
 )
 
+const largePlanAutoCollapseThreshold = 150
+
 func (m Model) handleReviewKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch m.mode {
 	case modeEditFile:
@@ -187,7 +189,15 @@ func (m Model) handleReviewKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 	case "e":
 		if m.focus == paneBefore && m.scan != nil && len(m.scan.Entries) > 0 {
-			m.syncAfterFromBefore()
+			rel := m.scan.Entries[m.beforeCursor].RelPath
+			if op := m.findOpByFrom(rel); op != nil {
+				d := planner.DestDir(op.To)
+				if m.collapsed[d] {
+					m.collapsed[d] = false
+					m.rebuildAfterRows()
+				}
+				m.selectOpRow(op.ID)
+			}
 			m.focus = paneAfter
 		}
 		if len(m.afterRows) == 0 {
@@ -378,7 +388,27 @@ func (m *Model) validateEditLive() {
 	m.editLiveDest = dest
 }
 
+func (m *Model) rebuildOpIndexes() {
+	if m.plan == nil {
+		m.opByID = nil
+		m.opByFrom = nil
+		m.folderCounts = nil
+		return
+	}
+	n := len(m.plan.Operations)
+	m.opByID = make(map[string]*planner.Operation, n)
+	m.opByFrom = make(map[string]*planner.Operation, n)
+	m.folderCounts = make(map[string]int)
+	for i := range m.plan.Operations {
+		op := &m.plan.Operations[i]
+		m.opByID[op.ID] = op
+		m.opByFrom[op.From] = op
+		m.folderCounts[planner.DestDir(op.To)]++
+	}
+}
+
 func (m *Model) rebuildAfterRows() {
+	m.rebuildOpIndexes()
 	groups := planner.GroupByDestDir(m.plan)
 	rows := make([]treeRow, 0, len(m.plan.Operations)+len(groups))
 	for _, g := range groups {
@@ -444,8 +474,9 @@ func (m *Model) syncAfterFromBefore() {
 	}
 	d := planner.DestDir(op.To)
 	if m.collapsed[d] {
-		m.collapsed[d] = false
-		m.rebuildAfterRows()
+		// Keep collapsed folders closed so large plans stay scannable; highlight the folder row.
+		m.selectFolderRow(d)
+		return
 	}
 	m.selectOpRow(op.ID)
 }
@@ -507,6 +538,9 @@ func (m Model) findOp(id string) *planner.Operation {
 	if m.plan == nil {
 		return nil
 	}
+	if m.opByID != nil {
+		return m.opByID[id]
+	}
 	for i := range m.plan.Operations {
 		if m.plan.Operations[i].ID == id {
 			return &m.plan.Operations[i]
@@ -518,6 +552,9 @@ func (m Model) findOp(id string) *planner.Operation {
 func (m Model) findOpByFrom(rel string) *planner.Operation {
 	if m.plan == nil {
 		return nil
+	}
+	if m.opByFrom != nil {
+		return m.opByFrom[rel]
 	}
 	for i := range m.plan.Operations {
 		if m.plan.Operations[i].From == rel {
@@ -834,6 +871,9 @@ func (m Model) renderAfterPane(innerW int, vis int) string {
 }
 
 func (m Model) countFolderOps(dir string) int {
+	if m.folderCounts != nil {
+		return m.folderCounts[dir]
+	}
 	n := 0
 	for _, op := range m.plan.Operations {
 		if planner.DestDir(op.To) == dir {

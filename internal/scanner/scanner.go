@@ -10,7 +10,7 @@ import (
 	"time"
 )
 
-const DefaultMaxFiles = 500
+const DefaultMaxFiles = 5000
 
 // Options controls how Scan traverses a target directory.
 type Options struct {

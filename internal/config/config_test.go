@@ -1,6 +1,7 @@
 package config
 
 import (
+	"os"
 	"path/filepath"
 	"testing"
 )
@@ -118,5 +119,32 @@ func TestConfigPerProviderKeyPersistenceAndResolve(t *testing.T) {
 	}
 	if got := loaded.ResolveProviderKey("openrouter", "https://openrouter.ai/api/v1"); got != "" {
 		t.Fatalf("expected empty key for unconfigured openrouter, got %q", got)
+	}
+}
+
+func TestConfigMigratesLegacyDefaultMaxFiles(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "legacy.yaml")
+	legacyYAML := "provider: openai-compatible\nbase_url: https://api.openai.com/v1\nmodel: gpt-6-luna\nmax_files: 500\n"
+	if err := os.WriteFile(cfgPath, []byte(legacyYAML), 0o600); err != nil {
+		t.Fatalf("write legacy config: %v", err)
+	}
+	loaded, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load legacy: %v", err)
+	}
+	if loaded.MaxFiles != 5000 {
+		t.Fatalf("expected legacy max_files=500 auto-upgraded to 5000, got %d", loaded.MaxFiles)
+	}
+
+	// Explicit custom value other than 500 must be preserved.
+	if _, err := SetValue(cfgPath, "max_files", "1200"); err != nil {
+		t.Fatalf("SetValue max_files: %v", err)
+	}
+	loaded2, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load custom: %v", err)
+	}
+	if loaded2.MaxFiles != 1200 {
+		t.Fatalf("expected custom max_files=1200 preserved, got %d", loaded2.MaxFiles)
 	}
 }

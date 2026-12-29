@@ -3,6 +3,7 @@ package updater
 import (
 	"archive/tar"
 	"bufio"
+	"bytes"
 	"compress/gzip"
 	"context"
 	"crypto/sha256"
@@ -345,20 +346,41 @@ func PerformUpdate(ctx context.Context, currentVersion string, opts UpdateOption
 	return nil, errors.New("unsupported install method")
 }
 
-func defaultBrewUpgrade(ctx context.Context, stdout, stderr io.Writer) error {
-	// Refresh local Homebrew tap metadata first so HOMEBREW_NO_AUTO_UPDATE or
-	// cooldown intervals never mask a newly published release.
+func defaultBrewUpgrade(ctx context.Context, _, _ io.Writer) error {
+	// Capture Homebrew output so normal upgrades stay quiet behind tame's inline spinner;
+	// surface the last few lines only if a command fails.
+	var out bytes.Buffer
+	env := append(os.Environ(), "HOMEBREW_NO_ENV_HINTS=1")
+
 	updateCmd := exec.CommandContext(ctx, "brew", "update")
-	updateCmd.Stdout = stdout
-	updateCmd.Stderr = stderr
+	updateCmd.Env = env
+	updateCmd.Stdout = &out
+	updateCmd.Stderr = &out
 	if err := updateCmd.Run(); err != nil {
-		return fmt.Errorf("brew update: %w", err)
+		return fmt.Errorf("brew update: %w%s", err, formatCmdFailureTail(out.String()))
 	}
 
+	out.Reset()
 	upgradeCmd := exec.CommandContext(ctx, "brew", "upgrade", DefaultHomebrewFormula)
-	upgradeCmd.Stdout = stdout
-	upgradeCmd.Stderr = stderr
-	return upgradeCmd.Run()
+	upgradeCmd.Env = env
+	upgradeCmd.Stdout = &out
+	upgradeCmd.Stderr = &out
+	if err := upgradeCmd.Run(); err != nil {
+		return fmt.Errorf("brew upgrade: %w%s", err, formatCmdFailureTail(out.String()))
+	}
+	return nil
+}
+
+func formatCmdFailureTail(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	lines := strings.Split(trimmed, "\n")
+	if len(lines) > 6 {
+		lines = lines[len(lines)-6:]
+	}
+	return "\n" + strings.Join(lines, "\n")
 }
 
 // SelfUpdateBinary downloads the release tarball + checksums.txt, verifies SHA-256,

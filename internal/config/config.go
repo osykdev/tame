@@ -14,9 +14,10 @@ import (
 )
 
 const (
-	DefaultProvider = "openai-compatible"
-	DefaultBaseURL  = "https://api.openai.com/v1"
-	DefaultModel    = "gpt-6-luna"
+	DefaultProvider       = "openai-compatible"
+	DefaultBaseURL        = "https://api.openai.com/v1"
+	DefaultModel          = "gpt-6-luna"
+	legacyDefaultMaxFiles = 500
 )
 
 // Config holds tame's LLM provider and safety configuration.
@@ -26,7 +27,7 @@ type Config struct {
 	Model        string            `yaml:"model" json:"model"`
 	APIKey       string            `yaml:"api_key" json:"api_key"`
 	ProviderKeys map[string]string `yaml:"provider_keys,omitempty" json:"provider_keys,omitempty"`
-	MaxFiles     int               `yaml:"max_files" json:"max_files"`
+	MaxFiles     int               `yaml:"max_files,omitempty" json:"max_files"`
 }
 
 // Default returns a Config populated with sensible defaults.
@@ -88,7 +89,12 @@ func Load(path string) (*Config, error) {
 				}
 			}
 			if fileCfg.MaxFiles > 0 {
-				cfg.MaxFiles = fileCfg.MaxFiles
+				if fileCfg.MaxFiles == legacyDefaultMaxFiles {
+					// Auto-upgrade legacy v0.1.0–v0.1.3 auto-saved default (500) to the new 5,000 cap.
+					cfg.MaxFiles = scanner.DefaultMaxFiles
+				} else {
+					cfg.MaxFiles = fileCfg.MaxFiles
+				}
 			}
 		}
 	}
@@ -133,7 +139,11 @@ func Save(path string, cfg *Config) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return fmt.Errorf("create config directory: %w", err)
 	}
-	data, err := yaml.Marshal(cfg)
+	toSave := *cfg
+	if toSave.MaxFiles == scanner.DefaultMaxFiles {
+		toSave.MaxFiles = 0
+	}
+	data, err := yaml.Marshal(&toSave)
 	if err != nil {
 		return fmt.Errorf("marshal config: %w", err)
 	}

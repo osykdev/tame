@@ -480,6 +480,79 @@ func TestReviewJumpScrollingKeys(t *testing.T) {
 	}
 }
 
+func TestLargeFolderPreflightProgressAndCollapsedOverview(t *testing.T) {
+	root := t.TempDir()
+	var ops []planner.RawOperation
+	// Create 180 files (160 clustered IMG_xxxx.jpg + 20 unique docs) -> triggers both >80 large-folder mode and >150 auto-collapse!
+	for i := 1; i <= 160; i++ {
+		name := fmt.Sprintf("IMG_%04d.jpg", i)
+		_ = os.WriteFile(filepath.Join(root, name), []byte("img"), 0o644)
+		ops = append(ops, planner.RawOperation{From: name, To: "Photos/" + name, Reason: "Pattern img_<NUM>.jpg"})
+	}
+	for i := 1; i <= 20; i++ {
+		name := fmt.Sprintf("note_%c_file.md", 'a'+(i%26))
+		_ = os.WriteFile(filepath.Join(root, name), []byte("md"), 0o644)
+		ops = append(ops, planner.RawOperation{From: name, To: "Notes/" + name, Reason: "Notes"})
+	}
+
+	m := NewModel(Options{
+		TargetPath:    root,
+		ScanOpts:      scanner.Options{},
+		PlanOpts:      planner.DefaultOptions(),
+		Provider:      &fakeProvider{resp: &llm.PlanResponse{Summary: "large", Operations: ops}},
+		EndpointLabel: "openai/gpt-6-luna",
+		Store:         history.NewStore(t.TempDir()),
+	})
+	next, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: 28})
+	m = next.(Model)
+	next, _ = m.Update(m.scanCmd()())
+	m = next.(Model)
+
+	// 1. Preflight displays large-folder cluster breakdown
+	if !strings.Contains(m.View(), "Large-folder mode:") || !strings.Contains(m.View(), "pattern clusters") {
+		t.Fatalf("expected large-folder cluster summary in Preflight:\n%s", m.View())
+	}
+
+	// 2. Planning state updates live label when planProgressMsg arrives
+	next, _ = m.Update(keyMsg("enter"))
+	m = next.(Model)
+	next, _ = m.Update(planProgressMsg{
+		reqID: m.planReqID,
+		progress: llm.PlanProgress{
+			Stage:   "classify",
+			Message: "Stage 2/2 · Classifying unique files · batch 1/2 (10/20)…",
+		},
+	})
+	m = next.(Model)
+	if !strings.Contains(m.View(), "Stage 2/2 · Classifying unique files") {
+		t.Fatalf("expected live batch progress in StatePlanning:\n%s", m.View())
+	}
+
+	// 3. Arriving at Review with >150 ops keeps focus on Before AND keeps After folders collapsed!
+	next, _ = m.Update(m.planCmd("", false)())
+	m = next.(Model)
+	if m.State() != StateReview {
+		t.Fatalf("expected StateReview, got %v", m.State())
+	}
+	if m.focus != paneBefore {
+		t.Fatalf("expected initial focus on paneBefore, got %v", m.focus)
+	}
+	if !m.collapsed["Photos"] || !m.collapsed["Notes"] {
+		t.Fatalf("expected After folders collapsed by default for >150 ops, got %+v", m.collapsed)
+	}
+	// Only the 2 collapsed folder header rows should appear in afterRows initially
+	if len(m.afterRows) != 2 {
+		t.Fatalf("expected 2 collapsed folder rows in After, got %d", len(m.afterRows))
+	}
+
+	// 4. Pressing 'e' from Before expands the focused file's collapsed folder and enters modeEditFile
+	next, _ = m.Update(keyMsg("e"))
+	m = next.(Model)
+	if m.mode != modeEditFile || m.collapsed["Photos"] {
+		t.Fatalf("expected 'e' from Before to expand Photos/ and open modeEditFile, mode=%v collapsed=%v", m.mode, m.collapsed["Photos"])
+	}
+}
+
 func TestReviewEscReturnsHomeAndClearsPromptState(t *testing.T) {
 	root := t.TempDir()
 	_ = os.WriteFile(filepath.Join(root, "a.pdf"), []byte("pdf"), 0o644)

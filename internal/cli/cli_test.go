@@ -319,14 +319,14 @@ func TestUpdateCommandCheckAndApply(t *testing.T) {
 		t.Fatalf("unexpected up-to-date output: %q", stdout.String())
 	}
 
-	// 3. tame update (performs upgrade)
+	// 3. tame update (performs quiet upgrade with clean Complete output)
 	stdout.Reset()
 	cmd = NewRootCmd(deps)
 	cmd.SetArgs([]string{"update"})
 	if err := cmd.Execute(); err != nil {
 		t.Fatalf("update failed: %v", err)
 	}
-	if !strings.Contains(stdout.String(), "Updated tame 0.1.1 → 0.1.2 (homebrew)") {
+	if !strings.Contains(stdout.String(), "✓ Complete (tame 0.1.1 → 0.1.2)") {
 		t.Fatalf("unexpected update output: %q", stdout.String())
 	}
 }

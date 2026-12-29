@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -280,23 +281,24 @@ func TestTruncatedFinishReasonFallsBackToSinglePlan(t *testing.T) {
 	}
 }
 
-func TestLargeFolderAutoUsesSinglePlanMode(t *testing.T) {
+func TestLargeFolderAutoUsesHybridPipeline(t *testing.T) {
 	entries := make([]scanner.FileEntry, LargeFolderSinglePlanThreshold+5)
 	for i := range entries {
-		entries[i] = scanner.FileEntry{RelPath: "f.pdf", Name: "f.pdf", Ext: ".pdf", SizeBytes: 10, ModTime: time.Now().UTC()}
+		name := fmt.Sprintf("IMG_%04d.pdf", i+1)
+		entries[i] = scanner.FileEntry{RelPath: name, Name: name, Ext: ".pdf", SizeBytes: 10, ModTime: time.Now().UTC()}
 	}
 	bigScan := &scanner.ScanResult{Root: "/tmp/big", Entries: entries}
 
 	var seenSchema string
-	client := NewOpenAICompatClient("https://api.openai.com/v1", "gpt-4o-mini", "sk-test")
+	client := NewOpenAICompatClient("https://api.openai.com/v1", "gpt-6-luna", "sk-test")
 	client.HTTPClient = &http.Client{
 		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 			b, _ := io.ReadAll(r.Body)
 			seenSchema = string(b)
 			return jsonResponse(http.StatusOK, map[string]any{
-				"model": "gpt-4o-mini",
+				"model": "gpt-6-luna",
 				"choices": []map[string]any{
-					{"finish_reason": "stop", "message": map[string]any{"content": `{"summary":"large folder single plan","operations":[]}`}},
+					{"finish_reason": "stop", "message": map[string]any{"content": `{"options":[{"title":"By Topic","summary":"large folder hybrid","folders":[{"name":"Scans","desc":"Scanned PDFs"}],"cluster_assignments":[{"cluster_id":"C1","folder_idx":0}]}]}`}},
 				},
 			}), nil
 		}),
@@ -305,7 +307,7 @@ func TestLargeFolderAutoUsesSinglePlanMode(t *testing.T) {
 	if _, err := client.Plan(context.Background(), PlanRequest{Scan: bigScan}); err != nil {
 		t.Fatalf("large folder Plan failed: %v", err)
 	}
-	if !strings.Contains(seenSchema, `"tame_plan"`) || strings.Contains(seenSchema, `"tame_multi_plan"`) {
-		t.Fatalf("expected large folder (>80 files) to use single-plan schema directly")
+	if !strings.Contains(seenSchema, `"tame_large_taxonomy"`) || strings.Contains(seenSchema, `"tame_multi_plan"`) {
+		t.Fatalf("expected large folder (>80 files) to use hybrid taxonomy schema, got: %s", seenSchema)
 	}
 }
