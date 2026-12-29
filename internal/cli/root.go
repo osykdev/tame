@@ -275,16 +275,7 @@ func runHeadless(
 	estTokens := provider.EstimateTokens(req)
 	if !jsonOut {
 		fmt.Fprintf(deps.Stderr, "tame: %d files · %s · ~%d tokens (metadata only)\n", len(scan.Entries), cfg.DisplayEndpoint(), estTokens)
-		if stats := llm.LargeFolderPlanInfo(scan, planOpts.AllowRename); stats.IsLarge {
-			if stats.ClusterCount > 0 {
-				if stats.InlineStage1 {
-					fmt.Fprintf(deps.Stderr, "tame: %d pattern cluster(s) covering %d files · %d unique (inline)\n",
-						stats.ClusterCount, stats.ClusteredFiles, stats.UniqueFiles)
-				} else {
-					fmt.Fprintf(deps.Stderr, "tame: %d pattern cluster(s) covering %d files · %d fast-track · %d unique (%d batch(es))\n",
-						stats.ClusterCount, stats.ClusteredFiles, stats.FastTrackFiles, stats.UniqueFiles, stats.BatchCount)
-				}
-			}
+		if len(scan.Entries) > llm.InlineClassifyThreshold {
 			req.OnProgress = func(p llm.PlanProgress) {
 				if p.Message != "" {
 					fmt.Fprintf(deps.Stderr, "tame: %s\n", p.Message)

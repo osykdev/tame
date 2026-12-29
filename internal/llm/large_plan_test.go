@@ -196,9 +196,23 @@ func TestLargeFolderHybridPipeline3StrategiesAndProgress(t *testing.T) {
 		t.Errorf("expected 2026/Screenshot..., got %q", resp.Options[2].Operations[100].To)
 	}
 
-	// Verify progress callbacks fired for taxonomy + all 3 batches
+	// Verify progress callbacks fired with clean user-facing text (no internal Stage/cluster/batch jargon)
 	if len(progressEvents) < 4 {
 		t.Fatalf("expected >= 4 progress events, got %d", len(progressEvents))
+	}
+	for _, ev := range progressEvents {
+		low := strings.ToLower(ev.Message)
+		if strings.Contains(low, "stage ") || strings.Contains(low, "cluster") || strings.Contains(low, "batch") {
+			t.Errorf("progress message should stay user-friendly without internal jargon: %q", ev.Message)
+		}
+	}
+
+	// Verify complexity-based upper ceiling scales by effective diversity (not raw count)
+	if maxFoldersForComplexity(2) != 6 {
+		t.Errorf("homogeneous 2-cluster folder should keep small ceiling 6, got %d", maxFoldersForComplexity(2))
+	}
+	if maxFoldersForComplexity(280) != 22 {
+		t.Errorf("diverse 280-topic folder should allow up to 22 folders, got %d", maxFoldersForComplexity(280))
 	}
 
 	// Verify EstimateTokens scales reasonably (not 20x exploded)

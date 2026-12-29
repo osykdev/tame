@@ -508,24 +508,28 @@ func TestLargeFolderPreflightProgressAndCollapsedOverview(t *testing.T) {
 	next, _ = m.Update(m.scanCmd()())
 	m = next.(Model)
 
-	// 1. Preflight displays large-folder cluster breakdown
-	if !strings.Contains(m.View(), "Large-folder") || !strings.Contains(m.View(), "cluster") {
-		t.Fatalf("expected large-folder cluster summary in Preflight:\n%s", m.View())
+	// 1. Preflight stays clean without exposing internal clustering/batch jargon
+	preflightView := m.View()
+	if strings.Contains(preflightView, "clusters") || strings.Contains(preflightView, "batch") || strings.Contains(preflightView, "fast-track") {
+		t.Fatalf("Preflight should not expose internal algorithm jargon:\n%s", preflightView)
+	}
+	if !strings.Contains(preflightView, "180 eligible") {
+		t.Fatalf("expected file count in Preflight:\n%s", preflightView)
 	}
 
-	// 2. Planning state updates live label when planProgressMsg arrives
+	// 2. Planning state displays clean user-facing percentage progress when planProgressMsg arrives
 	next, _ = m.Update(keyMsg("enter"))
 	m = next.(Model)
 	next, _ = m.Update(planProgressMsg{
 		reqID: m.planReqID,
 		progress: llm.PlanProgress{
 			Stage:   "classify",
-			Message: "Stage 2/2 · Classifying unique files · batch 1/2 (10/20)…",
+			Message: "Organizing files · 50% (90/180)",
 		},
 	})
 	m = next.(Model)
-	if !strings.Contains(m.View(), "Stage 2/2 · Classifying unique files") {
-		t.Fatalf("expected live batch progress in StatePlanning:\n%s", m.View())
+	if !strings.Contains(m.View(), "Organizing files · 50% (90/180)") {
+		t.Fatalf("expected clean percentage progress in StatePlanning:\n%s", m.View())
 	}
 
 	// 3. Arriving at Review with >150 ops keeps focus on Before AND keeps After folders collapsed!

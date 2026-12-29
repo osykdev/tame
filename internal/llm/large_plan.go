@@ -224,23 +224,11 @@ func (c *OpenAICompatClient) planUnified(ctx context.Context, req PlanRequest) (
 		}
 	}
 
-	stratLabel := "3 folder strategies"
-	if singleOption {
-		stratLabel = "folder strategy"
-	}
-	if inlineMode {
-		emitProgress(PlanProgress{
-			Stage:            "taxonomy",
-			Message:          fmt.Sprintf("Designing %s (%d files)…", stratLabel, sum.TotalFiles),
-			TotalUniqueFiles: len(inlineIndices),
-		})
-	} else {
-		emitProgress(PlanProgress{
-			Stage:            "taxonomy",
-			Message:          fmt.Sprintf("Stage 1/2 · Designing %s (%d files, %d clusters)…", stratLabel, sum.TotalFiles, len(sum.Clusters)),
-			TotalUniqueFiles: len(sum.UniqueIndices),
-		})
-	}
+	emitProgress(PlanProgress{
+		Stage:            "taxonomy",
+		Message:          fmt.Sprintf("Analyzing %d files…", sum.TotalFiles),
+		TotalUniqueFiles: len(sum.UniqueIndices),
+	})
 
 	// Stage 1: Design taxonomy + assign clusters + (inline unique files OR fast-track extensions).
 	var (
@@ -467,9 +455,14 @@ func (c *OpenAICompatClient) planUnified(ctx context.Context, req PlanRequest) (
 			concurrency = totalBatches
 		}
 
+		preAssigned := max(0, sum.TotalFiles-len(stage2Indices))
+		initPct := 0
+		if sum.TotalFiles > 0 {
+			initPct = preAssigned * 100 / sum.TotalFiles
+		}
 		emitProgress(PlanProgress{
 			Stage:            "classify",
-			Message:          fmt.Sprintf("Stage 2/2 · Classifying unique files · batch 0/%d (0/%d)…", totalBatches, len(stage2Indices)),
+			Message:          formatOrganizingProgress(preAssigned, sum.TotalFiles, initPct),
 			CompletedBatches: 0,
 			TotalBatches:     totalBatches,
 			ClassifiedFiles:  0,
@@ -506,7 +499,7 @@ func (c *OpenAICompatClient) planUnified(ctx context.Context, req PlanRequest) (
 					if err != nil {
 						firstErrMu.Lock()
 						if firstErr == nil {
-							firstErr = fmt.Errorf("stage 2 batch %d/%d failed: %w", chunkIdx+1, totalBatches, err)
+							firstErr = fmt.Errorf("classification batch %d/%d failed: %w", chunkIdx+1, totalBatches, err)
 							cancelBatches()
 						}
 						firstErrMu.Unlock()
@@ -515,9 +508,14 @@ func (c *OpenAICompatClient) planUnified(ctx context.Context, req PlanRequest) (
 					results[chunkIdx] = batchResult{chunkIdx: chunkIdx, items: items}
 					doneB := int(completedBatches.Add(1))
 					doneF := int(classifiedFiles.Add(int32(len(chunk))))
+					totalDone := min(sum.TotalFiles, preAssigned+doneF)
+					pct := 100
+					if sum.TotalFiles > 0 {
+						pct = totalDone * 100 / sum.TotalFiles
+					}
 					emitProgress(PlanProgress{
 						Stage:            "classify",
-						Message:          fmt.Sprintf("Stage 2/2 · Classifying unique files · batch %d/%d (%d/%d)…", doneB, totalBatches, doneF, len(stage2Indices)),
+						Message:          formatOrganizingProgress(totalDone, sum.TotalFiles, pct),
 						CompletedBatches: doneB,
 						TotalBatches:     totalBatches,
 						ClassifiedFiles:  doneF,
@@ -839,11 +837,18 @@ func buildUnifiedStage1Messages(
 		payload.Instruction = req.Prompt
 	}
 
+	effectiveComplexity := len(sum.UniqueIndices) + len(sum.Clusters)
+	maxFolders := maxFoldersForComplexity(effectiveComplexity)
+
 	inlineRule := ""
 	if inlineMode {
 		inlineRule = fmt.Sprintf(`
 - INLINE FILE ASSIGNMENTS: Because "inline_files" contains all %d unique files (id 0..%d), assign EVERY SINGLE id from 0 to %d in "file_assignments" ([{"id":0,"folder_idx":0}, ...]) for EVERY option! Never skip an ID.`, len(inlineIndices), len(inlineIndices)-1, len(inlineIndices)-1)
 	}
+
+	granularityRule := fmt.Sprintf(`- NATURAL GRANULARITY (NO ARTIFICIAL FLOOR, UP TO %d FOLDERS):
+   * Do NOT force a minimum folder count — if 400 files are genuinely homogeneous (e.g. camera photos), keep them in 1 folder and NEVER invent artificial splits like "Photos_1", "Photos_2".
+   * Conversely, when many genuinely distinct topics exist, use up to %d specific folders (or clean 2-level "Parent/Subtopic" paths such as "교육/시험·평가", "교육/학급·세특", "주거·금융/임대차", "주거·금융/세금·청구서") instead of cramming 40-80 mixed documents into a few vague catch-all buckets.`, maxFolders, maxFolders)
 
 	var sys string
 	if req.CurrentPlan != nil {
@@ -855,38 +860,46 @@ Strict rules:
 2. ALL folder "name" values MUST be written in "folder_language".
 3. For each folder, provide 1-2 real filenames from the input in "examples".
 4. Preserve existing folders untouched by "refinement_instruction" whenever appropriate.
-5. Never use absolute paths, "..", ".git", ".DS_Store", or macOS bundle names (.app, .pkg, etc.).` + inlineRule + `
+5. Never use absolute paths, "..", ".git", ".DS_Store", or macOS bundle names (.app, .pkg, etc.).` + "\n" + granularityRule + inlineRule + `
 6. Return ONLY JSON: {"options":[{"title":"Refined","summary":"...","folders":[{"name":"...","desc":"...","examples":["a.pdf"]}],"cluster_assignments":[],"ext_assignments":[],"file_assignments":[]}]}`
 	} else if singleOption {
 		sys = `You are tame, a safe local directory organizer (Taxonomy Design).
-Given folder statistics, pattern clusters, and representative unique files, design EXACTLY 1 clean, cohesive folder taxonomy (4-8 folders) and assign EVERY cluster in "clusters" to a 0-based "folder_idx" (or -1 for root).
+Given folder statistics, pattern clusters, and representative unique files, design EXACTLY 1 clean, cohesive folder taxonomy and assign EVERY cluster in "clusters" to a 0-based "folder_idx" (or -1 for root).
 
 Strict rules:
 1. "title" (1-3 words), "summary", and each folder's "desc" MUST be concise English.
 2. ALL folder "name" values MUST be written in "folder_language".
-3. For each folder, provide 1-2 real filenames from the input in "examples" to ground Stage 2 classification.
-4. Never use absolute paths, "..", ".git", ".DS_Store", or macOS bundle names (.app, .pkg, etc.).
+3. For each folder, provide 1-2 real filenames from the input in "examples".
+4. Never use absolute paths, "..", ".git", ".DS_Store", or macOS bundle names (.app, .pkg, etc.).` + "\n" + granularityRule + `
 5. Return ONLY JSON: {"options":[{"title":"By Topic","summary":"...","folders":[{"name":"...","desc":"...","examples":["a.pdf"]}],"cluster_assignments":[],"ext_assignments":[],"file_assignments":[]}]}`
 	} else {
 		sys = `You are tame, a safe local directory organizer (Unified Multi-Strategy Taxonomy & Integer-ID Assignment).
-Given folder statistics, repetitive pattern clusters, fast-track extensions (when present), and unique files, design EXACTLY 3 genuinely distinct, non-overlapping organizational strategies.
+Given folder statistics, repetitive pattern clusters, fast-track extensions (when present), and unique files, design EXACTLY 3 genuinely distinct, non-overlapping organizational strategies tailored specifically to THIS folder's files.
 
 Strict rules:
 1. MANDATORY LANGUAGE RULE:
-   - Every option's "title" (1-3 words, e.g. "By Topic", "Numbered", "By Timeline"), "summary", and every folder's "desc" MUST be concise English.
+   - Every option's "title" (1-3 words in English), "summary", and every folder's "desc" MUST be concise English.
    - ALL folder "name" values MUST be written in the exact language specified by "folder_language" (e.g. natural Korean folder names when "folder_language" is "Korean", NEVER English names like "Education Documents").
-2. THREE STRUCTURALLY DIFFERENT STRATEGIES (NO SYNONYM DUPLICATES):
-   - Option 1 ("By Topic"): 3-8 descriptive semantic domain folders tailored to the files (separate domains cleanly — e.g. school/education vs civic/military notices like 예비군, shopping/receipts, screenshots, photos, installers, dev/configs; never dump recognizable items into a lazy "기타" bucket).
-   - Option 2 ("Numbered"): 3-7 zero-padded numbered workflow folders ("01_...", "02_...", ...) ordered by priority/category. Multiple files should share category folders (never 1 folder per file).
-   - Option 3 ("By Timeline"): Chronological pure year folders covering every year in "year_counts" (e.g. "2024년", "2025년", "2026년" when Korean; "2024", "2025", "2026" when English). If all files share a single year, choose a third distinct axis (e.g. "By File Format" or "By Actionability").
-3. FEW-SHOT FOLDER GROUNDING:
+2. DATA-DRIVEN, ADAPTIVE 3 STRATEGIES (DO NOT HARDCODE THE SAME 3 TITLES EVERY TIME):
+   - Analyze this folder's actual contents (topic diversity, year spread, file formats, personal/work mix) and select the **3 best-fitting, structurally distinct** organizational axes from this palette (or invent a sharper 1-3 word English title that fits the data):
+     * **Nested Tree** (` + "`Nested Tree`" + ` / ` + "`By Hierarchy`" + `): Clean 2-level "Parent/Subtopic" folders separating broad areas into specific leaf folders (ideal when a folder has many mixed topics).
+     * **Fine-Grained Topic** (` + "`By Topic`" + ` / ` + "`By Domain`" + `): Flat, specific subject folders separating clear sub-domains cleanly.
+     * **Numbered Workflow** (` + "`Numbered`" + ` / ` + "`By Priority`" + `): Zero-padded "01_...", "02_..." workflow/importance folders (never 1 folder per file).
+     * **Year & Topic / Chronological** (` + "`Year & Topic`" + ` or ` + "`By Year`" + `): Nested "2025년/교육", "2025년/금융" when years contain many diverse files, OR pure year folders ("2024년", "2025년", "2026년") when simple chronological grouping fits better.
+     * **By Purpose / Actionability** (` + "`By Purpose`" + ` / ` + "`By Role`" + `): Grouped by how files are used (e.g. contracts/records vs active work/templates vs reference guides vs media vs installers).
+     * **By Context / Life Area** (` + "`By Context`" + ` / ` + "`Work & Life`" + `): Grouped by life/work sphere (e.g. school/work vs personal/housing/finance vs dev/tools).
+     * **By Format & Use** (` + "`By Format`" + `): Grouped by document/media/archive/data/installer roles when formats are highly diverse.
+   - Vary BOTH the grouping axis AND structure/style (e.g. flat vs 2-level nested vs numbered) across the 3 options. NEVER output synonym duplicates that group the same files with renamed folders.
+3. FOLDER GRANULARITY:
+` + granularityRule + `
+4. FEW-SHOT FOLDER GROUNDING:
    - For each folder, include 1-2 real sample filenames from the input in "examples".
-4. ASSIGNMENTS:
+5. ASSIGNMENTS:
    - Assign EVERY cluster_id from "clusters" in "cluster_assignments" and EVERY ext from "fast_track_exts" in "ext_assignments" using 0-based "folder_idx" (or -1 for root).` + inlineRule + `
-5. SAFETY:
+6. SAFETY:
    - Never use absolute paths, "..", ".git", ".DS_Store", or macOS bundle names (.app, .pkg, etc.).
    - Only reuse an existing directory from "existing_dirs" when genuinely matching.
-6. Return ONLY JSON: {"options":[{"title":"By Topic","summary":"...","folders":[{"name":"...","desc":"...","examples":["a.pdf"]}],"cluster_assignments":[],"ext_assignments":[],"file_assignments":[]}]}`
+7. Return ONLY JSON: {"options":[{"title":"Nested Tree","summary":"...","folders":[{"name":"...","desc":"...","examples":["a.pdf"]}],"cluster_assignments":[],"ext_assignments":[],"file_assignments":[]}]}`
 	}
 
 	userBytes, _ := json.Marshal(payload)
@@ -1522,4 +1535,31 @@ func chunkInts(items []int, size int) [][]int {
 		chunks = append(chunks, items[start:end])
 	}
 	return chunks
+}
+
+// maxFoldersForComplexity computes a soft upper folder ceiling based on effective topic
+// diversity (unique files + pattern clusters), never imposing an artificial minimum floor.
+func maxFoldersForComplexity(effectiveComplexity int) int {
+	switch {
+	case effectiveComplexity <= 15:
+		return 6
+	case effectiveComplexity <= 40:
+		return 10
+	case effectiveComplexity <= 120:
+		return 16
+	case effectiveComplexity <= 300:
+		return 22
+	default:
+		return 28
+	}
+}
+
+func formatOrganizingProgress(done, total, pct int) string {
+	if total <= 0 {
+		return "Organizing files…"
+	}
+	if done <= 0 {
+		return fmt.Sprintf("Organizing %d files…", total)
+	}
+	return fmt.Sprintf("Organizing files · %d%% (%d/%d)", pct, done, total)
 }

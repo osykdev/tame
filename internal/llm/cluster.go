@@ -24,7 +24,7 @@ const (
 	MaxStage1Clusters = 60
 
 	// MaxStage1SampleFiles caps stratified unique-file samples sent to Stage 1 taxonomy design.
-	MaxStage1SampleFiles = 80
+	MaxStage1SampleFiles = 120
 )
 
 // PatternCluster represents a conservative local cluster of repetitive machine-generated files.
