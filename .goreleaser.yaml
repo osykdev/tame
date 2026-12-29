@@ -1,0 +1,55 @@
+version: 2
+
+project_name: tame
+
+before:
+  hooks:
+    - go mod tidy
+    - go test ./...
+
+builds:
+  - id: tame
+    main: ./cmd/tame
+    binary: tame
+    env:
+      - CGO_ENABLED=0
+    goos:
+      - darwin
+      - linux
+    goarch:
+      - amd64
+      - arm64
+    ldflags:
+      - -s -w -X main.version={{.Version}}
+
+archives:
+  - id: default
+    formats:
+      - tar.gz
+    name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+
+checksum:
+  name_template: "checksums.txt"
+
+changelog:
+  sort: asc
+  filters:
+    exclude:
+      - "^docs:"
+      - "^test:"
+      - "^chore:"
+
+brews:
+  - name: tame
+    repository:
+      owner: osykdev
+      name: homebrew-tap
+      token: "{{ .Env.HOMEBREW_TAP_GITHUB_TOKEN }}"
+    directory: Formula
+    homepage: https://github.com/osykdev/tame
+    description: "Tame chaotic folders with Git-style safety — AI semantic planning, interactive diff staging, and transactional undo"
+    license: MIT
+    install: |
+      bin.install "tame"
+    test: |
+      system "#{bin}/tame", "version"
