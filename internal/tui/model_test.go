@@ -1,0 +1,210 @@
+package tui
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	tea "github.com/charmbracelet/bubbletea"
+	"github.com/osykdev/tame/internal/history"
+	"github.com/osykdev/tame/internal/llm"
+	"github.com/osykdev/tame/internal/planner"
+	"github.com/osykdev/tame/internal/scanner"
+)
+
+type fakeProvider struct {
+	planCalls int
+	resp      *llm.PlanResponse
+	refine    *llm.PlanResponse
+}
+
+func (f *fakeProvider) Plan(_ context.Context, req llm.PlanRequest) (*llm.PlanResponse, error) {
+	f.planCalls++
+	if req.CurrentPlan != nil && f.refine != nil {
+		return f.refine, nil
+	}
+	return f.resp, nil
+}
+
+func (f *fakeProvider) EstimateTokens(req llm.PlanRequest) int {
+	if req.CurrentPlan != nil {
+		return 780
+	}
+	return 420
+}
+
+func (f *fakeProvider) ModelName() string { return "mock-model" }
+
+func keyMsg(k string) tea.KeyMsg {
+	switch k {
+	case "enter":
+		return tea.KeyMsg{Type: tea.KeyEnter}
+	case "esc":
+		return tea.KeyMsg{Type: tea.KeyEsc}
+	case "tab":
+		return tea.KeyMsg{Type: tea.KeyTab}
+	case "down":
+		return tea.KeyMsg{Type: tea.KeyDown}
+	case "up":
+		return tea.KeyMsg{Type: tea.KeyUp}
+	case " ":
+		return tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{' '}}
+	default:
+		return tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(k)}
+	}
+}
+
+func typeString(m Model, s string) Model {
+	for _, r := range s {
+		next, _ := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
+		m = next.(Model)
+	}
+	return m
+}
+
+func TestTUISplitPaneEditRefineAndApplyFlow(t *testing.T) {
+	root := t.TempDir()
+	_ = os.WriteFile(filepath.Join(root, "invoice.pdf"), []byte("pdf"), 0o644)
+	_ = os.WriteFile(filepath.Join(root, "spec.md"), []byte("md"), 0o644)
+
+	prov := &fakeProvider{
+		resp: &llm.PlanResponse{
+			Summary: "Initial plan",
+			Operations: []planner.RawOperation{
+				{From: "invoice.pdf", To: "receipts/invoice.pdf", Reason: "receipt"},
+				{From: "spec.md", To: "docs/spec.md", Reason: "doc"},
+			},
+		},
+		refine: &llm.PlanResponse{
+			Summary: "Refined plan",
+			Operations: []planner.RawOperation{
+				{From: "invoice.pdf", To: "finance/invoice.pdf", Reason: "merged"},
+				{From: "spec.md", To: "work/spec.md", Reason: "refined"},
+			},
+		},
+	}
+
+	store := history.NewStore(t.TempDir())
+	m := NewModel(Options{
+		TargetPath:    root,
+		ScanOpts:      scanner.Options{},
+		PlanOpts:      planner.DefaultOptions(),
+		Provider:      prov,
+		EndpointLabel: "local/mock-model",
+		Store:         store,
+	})
+
+	// Resize to wide split-pane
+	next, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: 34})
+	m = next.(Model)
+
+	// Run scan cmd
+	scanMsg := m.scanCmd()()
+	next, _ = m.Update(scanMsg)
+	m = next.(Model)
+	if m.State() != StatePreflight {
+		t.Fatalf("expected StatePreflight, got %v", m.State())
+	}
+	if !strings.Contains(m.View(), "~420 tokens") {
+		t.Fatalf("expected token estimate in preflight view:\n%s", m.View())
+	}
+
+	// Confirm preflight -> trigger planning
+	next, _ = m.Update(keyMsg("enter"))
+	m = next.(Model)
+	if m.State() != StatePlanning {
+		t.Fatalf("expected StatePlanning, got %v", m.State())
+	}
+	pMsg := m.planCmd("", false)()
+	next, _ = m.Update(pMsg)
+	m = next.(Model)
+	if m.State() != StateReview {
+		t.Fatalf("expected StateReview, got %v", m.State())
+	}
+
+	// Verify wide split-pane renders BOTH panes
+	wideView := m.View()
+	if !strings.Contains(wideView, "Before (current") || !strings.Contains(wideView, "After (proposed)") {
+		t.Fatalf("expected split-pane Before & After headers, got:\n%s", wideView)
+	}
+
+	// Move cursor onto docs/spec.md (row 0=docs/, row 1=spec.md) and inline edit to "engineering"
+	next, _ = m.Update(keyMsg("down"))
+	m = next.(Model)
+	next, _ = m.Update(keyMsg("e"))
+	m = next.(Model)
+	if m.mode != modeEditFile {
+		t.Fatalf("expected modeEditFile, got %v", m.mode)
+	}
+
+	// Clear existing "docs" via SetValue test or backspace and type traversal "../bad"
+	m.input.SetValue("../bad")
+	m.validateEditLive()
+	if m.editLiveErr == "" {
+		t.Fatal("expected live validation error for ../bad")
+	}
+
+	// Now set valid destination "engineering" and confirm
+	m.input.SetValue("engineering")
+	m.validateEditLive()
+	next, _ = m.Update(keyMsg("enter"))
+	m = next.(Model)
+	if m.mode != modeNormal {
+		t.Fatalf("expected modeNormal after valid edit, got %v (err=%s)", m.mode, m.editLiveErr)
+	}
+
+	// Trigger refinement via `r` -> must show token estimate confirm before sending!
+	next, _ = m.Update(keyMsg("r"))
+	m = next.(Model)
+	m = typeString(m, "move receipts into finance")
+	next, _ = m.Update(keyMsg("enter"))
+	m = next.(Model)
+	if m.mode != modeReplanConfirm {
+		t.Fatalf("expected modeReplanConfirm, got %v", m.mode)
+	}
+	if !strings.Contains(m.View(), "~780 tokens") {
+		t.Fatalf("expected inline refinement token confirmation in view:\n%s", m.View())
+	}
+
+	// Confirm refinement -> spec.md must STAY in engineering/ (UserEdited lock), invoice.pdf moves to finance/
+	next, _ = m.Update(keyMsg("enter"))
+	m = next.(Model)
+	refMsg := m.planCmd(m.pendingRefineStr, true)()
+	next, _ = m.Update(refMsg)
+	m = next.(Model)
+
+	specOp := m.findOpByFrom("spec.md")
+	invOp := m.findOpByFrom("invoice.pdf")
+	if specOp.To != "engineering/spec.md" {
+		t.Fatalf("expected UserEdited spec.md preserved at engineering/spec.md, got %s", specOp.To)
+	}
+	if invOp.To != "finance/invoice.pdf" {
+		t.Fatalf("expected invoice.pdf refined to finance/invoice.pdf, got %s", invOp.To)
+	}
+
+	// Verify narrow fallback (< 100 cols) shows tabbed single pane
+	next, _ = m.Update(tea.WindowSizeMsg{Width: 80, Height: 28})
+	m = next.(Model)
+	narrowView := m.View()
+	if !strings.Contains(narrowView, "(tab to switch)") {
+		t.Fatalf("expected narrow tab toggle indicator, got:\n%s", narrowView)
+	}
+
+	// Apply plan
+	next, _ = m.Update(keyMsg("enter"))
+	m = next.(Model)
+	if m.State() != StateApplying {
+		t.Fatalf("expected StateApplying, got %v", m.State())
+	}
+	aMsg := m.applyCmd()()
+	next, _ = m.Update(aMsg)
+	m = next.(Model)
+	if m.State() != StateDone || m.Transaction() == nil {
+		t.Fatalf("expected StateDone with transaction, got state=%v err=%s", m.State(), m.errMsg)
+	}
+	if !strings.Contains(m.View(), "tame undo "+m.Transaction().ID) {
+		t.Fatalf("expected undo command in Done screen:\n%s", m.View())
+	}
+}

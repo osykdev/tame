@@ -1,0 +1,169 @@
+package cli
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/osykdev/tame/internal/config"
+	"github.com/osykdev/tame/internal/llm"
+	"github.com/osykdev/tame/internal/planner"
+)
+
+type stubProvider struct {
+	ops []planner.RawOperation
+}
+
+func (s *stubProvider) Plan(_ context.Context, _ llm.PlanRequest) (*llm.PlanResponse, error) {
+	return &llm.PlanResponse{
+		Summary:    "Organized into finance and docs",
+		Operations: s.ops,
+		Model:      "stub-model",
+	}, nil
+}
+
+func (s *stubProvider) EstimateTokens(_ llm.PlanRequest) int { return 310 }
+func (s *stubProvider) ModelName() string                    { return "stub-model" }
+
+func testDeps(t *testing.T, ops []planner.RawOperation) (Deps, *bytes.Buffer, *bytes.Buffer) {
+	t.Helper()
+	t.Setenv("TAME_API_KEY", "sk-test")
+	t.Setenv("OPENAI_API_KEY", "")
+
+	var stdout, stderr bytes.Buffer
+	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+	histDir := filepath.Join(t.TempDir(), "history")
+
+	return Deps{
+		Stdout:     &stdout,
+		Stderr:     &stderr,
+		Stdin:      strings.NewReader(""),
+		ConfigPath: cfgPath,
+		HistoryDir: histDir,
+		Version:    "0.1.0-test",
+		NewProvider: func(_ *config.Config) llm.Provider {
+			return &stubProvider{ops: ops}
+		},
+	}, &stdout, &stderr
+}
+
+func TestHeadlessDryRunJSONApplyHistoryAndUndo(t *testing.T) {
+	root := t.TempDir()
+	_ = os.WriteFile(filepath.Join(root, "invoice.pdf"), []byte("pdf"), 0o644)
+	_ = os.WriteFile(filepath.Join(root, "notes.md"), []byte("md"), 0o644)
+
+	ops := []planner.RawOperation{
+		{From: "invoice.pdf", To: "finance/invoice.pdf", Reason: "invoice"},
+		{From: "notes.md", To: "docs/notes.md", Reason: "notes"},
+	}
+
+	deps, stdout, _ := testDeps(t, ops)
+
+	// 1. --dry-run --json must not touch disk and must emit valid JSON with estimated_tokens
+	cmd := NewRootCmd(deps)
+	cmd.SetArgs([]string{root, "--dry-run", "--json"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("dry-run --json failed: %v", err)
+	}
+	var dryPayload map[string]any
+	if err := json.Unmarshal(stdout.Bytes(), &dryPayload); err != nil {
+		t.Fatalf("invalid JSON output: %v\n%s", err, stdout.String())
+	}
+	if dryPayload["estimated_tokens"].(float64) != 310 {
+		t.Fatalf("expected estimated_tokens=310, got %v", dryPayload["estimated_tokens"])
+	}
+	if _, err := os.Stat(filepath.Join(root, "invoice.pdf")); err != nil {
+		t.Fatalf("dry-run should not move files: %v", err)
+	}
+
+	// 2. --yes applies moves cleanly
+	stdout.Reset()
+	cmd = NewRootCmd(deps)
+	cmd.SetArgs([]string{root, "--yes"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("--yes apply failed: %v", err)
+	}
+	if !strings.Contains(stdout.String(), "Undo anytime: tame undo ") {
+		t.Fatalf("expected undo hint, got:\n%s", stdout.String())
+	}
+	if _, err := os.Stat(filepath.Join(root, "finance/invoice.pdf")); err != nil {
+		t.Fatalf("expected moved file: %v", err)
+	}
+
+	// 3. history lists the applied transaction
+	stdout.Reset()
+	cmd = NewRootCmd(deps)
+	cmd.SetArgs([]string{"history"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("history failed: %v", err)
+	}
+	if !strings.Contains(stdout.String(), "applied") {
+		t.Fatalf("expected applied tx in history:\n%s", stdout.String())
+	}
+
+	// 4. undo restores everything cleanly
+	stdout.Reset()
+	cmd = NewRootCmd(deps)
+	cmd.SetArgs([]string{"undo"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("undo failed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "invoice.pdf")); err != nil {
+		t.Fatalf("expected invoice.pdf restored: %v", err)
+	}
+}
+
+func TestHeadlessYesAbortsAllOrNothingOnConflict(t *testing.T) {
+	root := t.TempDir()
+	_ = os.WriteFile(filepath.Join(root, "a.pdf"), []byte("1"), 0o644)
+	_ = os.WriteFile(filepath.Join(root, "b.pdf"), []byte("2"), 0o644)
+	_ = os.MkdirAll(filepath.Join(root, "docs"), 0o755)
+	_ = os.WriteFile(filepath.Join(root, "docs", "b.pdf"), []byte("existing"), 0o644)
+
+	ops := []planner.RawOperation{
+		{From: "a.pdf", To: "docs/a.pdf", Reason: "ok"},
+		{From: "b.pdf", To: "docs/b.pdf", Reason: "collides"},
+	}
+
+	deps, _, _ := testDeps(t, ops)
+	cmd := NewRootCmd(deps)
+	cmd.SetArgs([]string{root, "--yes"})
+	if err := cmd.Execute(); err == nil {
+		t.Fatal("expected --yes to abort on conflict")
+	}
+
+	// Neither file should have moved
+	if _, err := os.Stat(filepath.Join(root, "a.pdf")); err != nil {
+		t.Fatalf("expected a.pdf untouched on abort: %v", err)
+	}
+}
+
+func TestConfigInitSetAndShow(t *testing.T) {
+	deps, stdout, _ := testDeps(t, nil)
+
+	cmd := NewRootCmd(deps)
+	cmd.SetArgs([]string{"config", "init"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("config init: %v", err)
+	}
+
+	cmd = NewRootCmd(deps)
+	cmd.SetArgs([]string{"config", "set", "model", "qwen2.5:7b"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("config set: %v", err)
+	}
+
+	stdout.Reset()
+	cmd = NewRootCmd(deps)
+	cmd.SetArgs([]string{"config", "show"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("config show: %v", err)
+	}
+	if !strings.Contains(stdout.String(), "qwen2.5:7b") {
+		t.Fatalf("expected updated model in config show:\n%s", stdout.String())
+	}
+}

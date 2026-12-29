@@ -1,0 +1,1129 @@
+package tui
+
+import (
+	"context"
+	"fmt"
+	"path"
+	"strings"
+
+	"github.com/charmbracelet/bubbles/spinner"
+	"github.com/charmbracelet/bubbles/textinput"
+	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
+	"github.com/osykdev/tame/internal/executor"
+	"github.com/osykdev/tame/internal/history"
+	"github.com/osykdev/tame/internal/llm"
+	"github.com/osykdev/tame/internal/planner"
+	"github.com/osykdev/tame/internal/scanner"
+)
+
+// State tracks the top-level screen of the TUI state machine.
+type State int
+
+const (
+	StateScanning State = iota
+	StatePreflight
+	StatePlanning
+	StateReview
+	StateApplying
+	StateDone
+	StateError
+)
+
+type paneFocus int
+
+const (
+	paneAfter paneFocus = iota
+	paneBefore
+)
+
+type reviewMode int
+
+const (
+	modeNormal reviewMode = iota
+	modeEditFile
+	modeEditFolder
+	modeReplanInput
+	modeReplanConfirm
+)
+
+// Options configures a TUI session.
+type Options struct {
+	TargetPath    string
+	ScanOpts      scanner.Options
+	PlanOpts      planner.Options
+	Prompt        string
+	Provider      llm.Provider
+	EndpointLabel string
+	Store         *history.Store
+}
+
+// Async tea.Msg payloads.
+type scanDoneMsg struct {
+	res *scanner.ScanResult
+	err error
+}
+
+type planDoneMsg struct {
+	resp      *llm.PlanResponse
+	isRefine  bool
+	usedInput string
+	err       error
+}
+
+type applyDoneMsg struct {
+	tx  *history.Transaction
+	err error
+}
+
+type treeRow struct {
+	isFolder bool
+	dir      string
+	opID     string
+}
+
+// Model implements tea.Model for tame's split-pane TUI.
+type Model struct {
+	opts   Options
+	theme  theme
+	state  State
+	width  int
+	height int
+
+	spinner spinner.Model
+	input   textinput.Model
+
+	scan             *scanner.ScanResult
+	plan             *planner.Plan
+	tx               *history.Transaction
+	estimatedTokens  int
+	refineEstTokens  int
+	pendingRefineStr string
+	editingPreflight bool
+	errMsg           string
+	statusMsg        string
+	statusIsErr      bool
+
+	// Review pane state
+	focus         paneFocus
+	mode          reviewMode
+	collapsed     map[string]bool
+	afterRows     []treeRow
+	afterCursor   int
+	afterOffset   int
+	beforeCursor  int
+	beforeOffset  int
+	editOpID      string
+	editOldDir    string
+	editLiveErr   string
+	editLiveDest  string
+	planningLabel string
+}
+
+// NewModel initializes a TUI Model starting in StateScanning.
+func NewModel(opts Options) Model {
+	sp := spinner.New()
+	sp.Spinner = spinner.Dot
+
+	ti := textinput.New()
+	ti.CharLimit = 256
+	ti.Width = 52
+
+	return Model{
+		opts:          opts,
+		theme:         defaultTheme(),
+		state:         StateScanning,
+		width:         110,
+		height:        30,
+		spinner:       sp,
+		input:         ti,
+		focus:         paneAfter,
+		mode:          modeNormal,
+		collapsed:     make(map[string]bool),
+		planningLabel: "Analyzing filenames and building plan...",
+	}
+}
+
+// Run launches the interactive Bubble Tea program on the alt screen.
+func Run(opts Options) (Model, error) {
+	p := tea.NewProgram(NewModel(opts), tea.WithAltScreen())
+	finalModel, err := p.Run()
+	if err != nil {
+		return Model{}, err
+	}
+	if m, ok := finalModel.(Model); ok {
+		return m, nil
+	}
+	return Model{}, nil
+}
+
+func (m Model) Init() tea.Cmd {
+	return tea.Batch(m.spinner.Tick, m.scanCmd())
+}
+
+func (m Model) scanCmd() tea.Cmd {
+	target := m.opts.TargetPath
+	scanOpts := m.opts.ScanOpts
+	return func() tea.Msg {
+		res, err := scanner.Scan(target, scanOpts)
+		return scanDoneMsg{res: res, err: err}
+	}
+}
+
+func (m Model) planCmd(prompt string, isRefine bool) tea.Cmd {
+	req := llm.PlanRequest{
+		Scan:        m.scan,
+		Prompt:      prompt,
+		AllowRename: m.opts.PlanOpts.AllowRename,
+	}
+	if isRefine {
+		req.CurrentPlan = m.plan
+	}
+	provider := m.opts.Provider
+	return func() tea.Msg {
+		resp, err := provider.Plan(context.Background(), req)
+		return planDoneMsg{resp: resp, isRefine: isRefine, usedInput: prompt, err: err}
+	}
+}
+
+func (m Model) applyCmd() tea.Cmd {
+	plan := m.plan
+	store := m.opts.Store
+	meta := executor.ApplyMeta{
+		Prompt: m.opts.Prompt,
+		Model:  m.opts.Provider.ModelName(),
+	}
+	return func() tea.Msg {
+		tx, err := executor.Apply(context.Background(), plan, store, meta, nil)
+		return applyDoneMsg{tx: tx, err: err}
+	}
+}
+
+func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	switch msg := msg.(type) {
+	case tea.WindowSizeMsg:
+		m.width = msg.Width
+		m.height = msg.Height
+		if m.width > 16 {
+			m.input.Width = min(72, m.width-16)
+		}
+		return m, nil
+
+	case spinner.TickMsg:
+		if m.state == StateScanning || m.state == StatePlanning || m.state == StateApplying {
+			var cmd tea.Cmd
+			m.spinner, cmd = m.spinner.Update(msg)
+			return m, cmd
+		}
+		return m, nil
+
+	case scanDoneMsg:
+		if msg.err != nil {
+			m.state = StateError
+			m.errMsg = msg.err.Error()
+			return m, nil
+		}
+		m.scan = msg.res
+		if len(m.scan.Entries) == 0 {
+			m.state = StateDone
+			m.statusMsg = "No eligible files found to organize."
+			return m, nil
+		}
+		m.estimatedTokens = m.opts.Provider.EstimateTokens(llm.PlanRequest{
+			Scan:        m.scan,
+			Prompt:      m.opts.Prompt,
+			AllowRename: m.opts.PlanOpts.AllowRename,
+		})
+		m.state = StatePreflight
+		return m, nil
+
+	case planDoneMsg:
+		if msg.err != nil {
+			if msg.isRefine && m.plan != nil {
+				// Return gracefully to review screen on refinement failure.
+				m.state = StateReview
+				m.mode = modeNormal
+				m.statusMsg = fmt.Sprintf("Re-plan failed: %v", msg.err)
+				m.statusIsErr = true
+				return m, nil
+			}
+			m.state = StateError
+			m.errMsg = msg.err.Error()
+			return m, nil
+		}
+
+		if msg.isRefine && m.plan != nil {
+			m.plan = planner.MergeRefinedPlan(m.plan, msg.resp.Summary, msg.usedInput, msg.resp.Operations, m.scan, m.opts.PlanOpts)
+			m.statusMsg = "Plan refined (manual edits & toggles preserved)."
+			m.statusIsErr = false
+		} else {
+			m.plan = planner.BuildPlan(m.scan, msg.resp.Summary, msg.usedInput, msg.resp.Operations, m.opts.PlanOpts)
+			m.statusMsg = ""
+			m.statusIsErr = false
+		}
+
+		m.state = StateReview
+		m.mode = modeNormal
+		m.rebuildAfterRows()
+		m.syncBeforeFromAfter()
+		return m, nil
+
+	case applyDoneMsg:
+		m.tx = msg.tx
+		if msg.err != nil {
+			m.state = StateError
+			if msg.tx != nil && len(msg.tx.Moves) > 0 {
+				m.errMsg = fmt.Sprintf("%v\nPartial changes recorded. Roll back with: tame undo %s", msg.err, msg.tx.ID)
+			} else {
+				m.errMsg = msg.err.Error()
+			}
+			return m, nil
+		}
+		m.state = StateDone
+		return m, nil
+
+	case tea.KeyMsg:
+		return m.handleKey(msg)
+	}
+
+	return m, nil
+}
+
+func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	key := msg.String()
+
+	if key == "ctrl+c" {
+		return m, tea.Quit
+	}
+
+	switch m.state {
+	case StatePreflight:
+		return m.handlePreflightKey(msg)
+	case StateReview:
+		return m.handleReviewKey(msg)
+	case StateDone, StateError:
+		if key == "q" || key == "enter" || key == "esc" {
+			return m, tea.Quit
+		}
+	case StateScanning, StatePlanning:
+		if key == "q" {
+			return m, tea.Quit
+		}
+	}
+
+	return m, nil
+}
+
+func (m Model) handlePreflightKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	if m.editingPreflight {
+		switch msg.String() {
+		case "esc":
+			m.editingPreflight = false
+			m.input.Blur()
+			return m, nil
+		case "enter":
+			m.opts.Prompt = strings.TrimSpace(m.input.Value())
+			m.editingPreflight = false
+			m.input.Blur()
+			m.estimatedTokens = m.opts.Provider.EstimateTokens(llm.PlanRequest{
+				Scan:        m.scan,
+				Prompt:      m.opts.Prompt,
+				AllowRename: m.opts.PlanOpts.AllowRename,
+			})
+			return m, nil
+		default:
+			var cmd tea.Cmd
+			m.input, cmd = m.input.Update(msg)
+			return m, cmd
+		}
+	}
+
+	switch msg.String() {
+	case "q", "esc":
+		return m, tea.Quit
+	case "p":
+		m.editingPreflight = true
+		m.input.Placeholder = "e.g. group by project and year"
+		m.input.SetValue(m.opts.Prompt)
+		m.input.Focus()
+		return m, textinput.Blink
+	case "enter":
+		m.state = StatePlanning
+		m.planningLabel = "Analyzing metadata and proposing directory layout..."
+		return m, tea.Batch(m.spinner.Tick, m.planCmd(m.opts.Prompt, false))
+	}
+	return m, nil
+}
+
+func (m Model) handleReviewKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	switch m.mode {
+	case modeEditFile:
+		return m.handleEditFileKey(msg)
+	case modeEditFolder:
+		return m.handleEditFolderKey(msg)
+	case modeReplanInput:
+		return m.handleReplanInputKey(msg)
+	case modeReplanConfirm:
+		return m.handleReplanConfirmKey(msg)
+	}
+
+	switch msg.String() {
+	case "q", "esc":
+		return m, tea.Quit
+
+	case "tab":
+		if m.focus == paneAfter {
+			m.focus = paneBefore
+		} else {
+			m.focus = paneAfter
+		}
+		return m, nil
+
+	case "up", "k":
+		if m.focus == paneAfter {
+			if m.afterCursor > 0 {
+				m.afterCursor--
+				m.syncBeforeFromAfter()
+			}
+		} else {
+			if m.beforeCursor > 0 {
+				m.beforeCursor--
+				m.syncAfterFromBefore()
+			}
+		}
+		m.adjustScroll()
+		return m, nil
+
+	case "down", "j":
+		if m.focus == paneAfter {
+			if m.afterCursor < len(m.afterRows)-1 {
+				m.afterCursor++
+				m.syncBeforeFromAfter()
+			}
+		} else {
+			if m.scan != nil && m.beforeCursor < len(m.scan.Entries)-1 {
+				m.beforeCursor++
+				m.syncAfterFromBefore()
+			}
+		}
+		m.adjustScroll()
+		return m, nil
+
+	case "left", "h":
+		if m.focus == paneAfter && len(m.afterRows) > 0 {
+			row := m.afterRows[m.afterCursor]
+			if row.isFolder {
+				m.collapsed[row.dir] = true
+				m.rebuildAfterRows()
+			} else if op := m.findOp(row.opID); op != nil {
+				d := planner.DestDir(op.To)
+				m.collapsed[d] = true
+				m.rebuildAfterRows()
+				m.selectFolderRow(d)
+			}
+			m.adjustScroll()
+		}
+		return m, nil
+
+	case "right", "l":
+		if m.focus == paneAfter && len(m.afterRows) > 0 {
+			row := m.afterRows[m.afterCursor]
+			if row.isFolder {
+				m.collapsed[row.dir] = false
+				m.rebuildAfterRows()
+			}
+		}
+		return m, nil
+
+	case " ":
+		if m.focus == paneAfter && len(m.afterRows) > 0 {
+			row := m.afterRows[m.afterCursor]
+			if row.isFolder {
+				planner.ToggleFolder(m.plan, m.scan, row.dir, m.opts.PlanOpts)
+			} else {
+				planner.ToggleOperation(m.plan, m.scan, row.opID, m.opts.PlanOpts)
+			}
+			m.statusMsg = ""
+		} else if m.focus == paneBefore && m.scan != nil && len(m.scan.Entries) > 0 {
+			rel := m.scan.Entries[m.beforeCursor].RelPath
+			if op := m.findOpByFrom(rel); op != nil {
+				planner.ToggleOperation(m.plan, m.scan, op.ID, m.opts.PlanOpts)
+				m.statusMsg = ""
+			}
+		}
+		return m, nil
+
+	case "a":
+		planner.ToggleAll(m.plan, m.scan, m.opts.PlanOpts)
+		m.statusMsg = ""
+		return m, nil
+
+	case "e":
+		if m.focus == paneBefore && m.scan != nil && len(m.scan.Entries) > 0 {
+			m.syncAfterFromBefore()
+			m.focus = paneAfter
+		}
+		if len(m.afterRows) == 0 {
+			return m, nil
+		}
+		row := m.afterRows[m.afterCursor]
+		if row.isFolder {
+			m.mode = modeEditFolder
+			m.editOldDir = row.dir
+			m.editLiveErr = ""
+			m.input.Placeholder = "new folder path (e.g. finance/2026)"
+			if row.dir == "." {
+				m.input.SetValue("")
+			} else {
+				m.input.SetValue(row.dir)
+			}
+			m.input.Focus()
+			return m, textinput.Blink
+		}
+		op := m.findOp(row.opID)
+		if op == nil {
+			return m, nil
+		}
+		m.mode = modeEditFile
+		m.editOpID = op.ID
+		m.editLiveErr = ""
+		if m.opts.PlanOpts.AllowRename {
+			m.input.Placeholder = "destination relative path (e.g. docs/report.pdf)"
+			m.input.SetValue(op.To)
+		} else {
+			m.input.Placeholder = "destination folder (e.g. finance/2026)"
+			d := planner.DestDir(op.To)
+			if d == "." {
+				m.input.SetValue("")
+			} else {
+				m.input.SetValue(d)
+			}
+		}
+		m.validateEditLive()
+		m.input.Focus()
+		return m, textinput.Blink
+
+	case "r":
+		m.mode = modeReplanInput
+		m.input.Placeholder = "refinement instruction (e.g. merge receipts & invoices into finance/)"
+		m.input.SetValue("")
+		m.input.Focus()
+		return m, textinput.Blink
+
+	case "enter":
+		stagedValid, stagedBlocked, _ := m.plan.Stats()
+		if stagedBlocked > 0 {
+			m.statusMsg = fmt.Sprintf("Cannot apply: %d staged item(s) have conflicts or invalid paths (press e to fix or Space to uncheck).", stagedBlocked)
+			m.statusIsErr = true
+			return m, nil
+		}
+		if stagedValid == 0 {
+			m.statusMsg = "Nothing staged to apply — press Space to stage files."
+			m.statusIsErr = true
+			return m, nil
+		}
+		m.state = StateApplying
+		m.planningLabel = fmt.Sprintf("Applying %d move(s)...", stagedValid)
+		return m, tea.Batch(m.spinner.Tick, m.applyCmd())
+	}
+
+	return m, nil
+}
+
+func (m Model) handleEditFileKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	switch msg.String() {
+	case "esc":
+		m.mode = modeNormal
+		m.editLiveErr = ""
+		m.input.Blur()
+		return m, nil
+	case "enter":
+		if m.editLiveErr != "" {
+			return m, nil
+		}
+		if err := planner.EditDestination(m.plan, m.scan, m.editOpID, m.input.Value(), m.opts.PlanOpts); err != nil {
+			m.editLiveErr = err.Error()
+			return m, nil
+		}
+		m.mode = modeNormal
+		m.input.Blur()
+		m.rebuildAfterRows()
+		m.selectOpRow(m.editOpID)
+		m.syncBeforeFromAfter()
+		m.adjustScroll()
+		m.statusMsg = "Updated destination (locked against re-plan)."
+		m.statusIsErr = false
+		return m, nil
+	default:
+		var cmd tea.Cmd
+		m.input, cmd = m.input.Update(msg)
+		m.validateEditLive()
+		return m, cmd
+	}
+}
+
+func (m Model) handleEditFolderKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	switch msg.String() {
+	case "esc":
+		m.mode = modeNormal
+		m.editLiveErr = ""
+		m.input.Blur()
+		return m, nil
+	case "enter":
+		if err := planner.RenameFolderGroup(m.plan, m.scan, m.editOldDir, m.input.Value(), m.opts.PlanOpts); err != nil {
+			m.editLiveErr = err.Error()
+			return m, nil
+		}
+		newDir := strings.TrimSpace(strings.TrimSuffix(m.input.Value(), "/"))
+		if newDir == "" {
+			newDir = "."
+		}
+		m.mode = modeNormal
+		m.editLiveErr = ""
+		m.input.Blur()
+		m.rebuildAfterRows()
+		m.selectFolderRow(newDir)
+		m.adjustScroll()
+		m.statusMsg = fmt.Sprintf("Renamed folder %s/ → %s/ (locked against re-plan).", m.editOldDir, newDir)
+		m.statusIsErr = false
+		return m, nil
+	default:
+		var cmd tea.Cmd
+		m.input, cmd = m.input.Update(msg)
+		m.editLiveErr = ""
+		return m, cmd
+	}
+}
+
+func (m Model) handleReplanInputKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	switch msg.String() {
+	case "esc":
+		m.mode = modeNormal
+		m.input.Blur()
+		return m, nil
+	case "enter":
+		instr := strings.TrimSpace(m.input.Value())
+		if instr == "" {
+			return m, nil
+		}
+		m.pendingRefineStr = instr
+		m.refineEstTokens = m.opts.Provider.EstimateTokens(llm.PlanRequest{
+			Scan:        m.scan,
+			Prompt:      instr,
+			AllowRename: m.opts.PlanOpts.AllowRename,
+			CurrentPlan: m.plan,
+		})
+		m.mode = modeReplanConfirm
+		m.input.Blur()
+		return m, nil
+	default:
+		var cmd tea.Cmd
+		m.input, cmd = m.input.Update(msg)
+		return m, cmd
+	}
+}
+
+func (m Model) handleReplanConfirmKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	switch msg.String() {
+	case "esc", "n":
+		m.mode = modeNormal
+		return m, nil
+	case "enter", "y":
+		m.state = StatePlanning
+		m.mode = modeNormal
+		m.planningLabel = "Refining plan with your instruction..."
+		return m, tea.Batch(m.spinner.Tick, m.planCmd(m.pendingRefineStr, true))
+	}
+	return m, nil
+}
+
+func (m *Model) validateEditLive() {
+	op := m.findOp(m.editOpID)
+	if op == nil {
+		return
+	}
+	dest, err := planner.ValidateEditInput(m.scan, *op, m.input.Value(), m.opts.PlanOpts)
+	if err != nil {
+		m.editLiveErr = err.Error()
+		m.editLiveDest = ""
+		return
+	}
+	m.editLiveErr = ""
+	m.editLiveDest = dest
+}
+
+func (m *Model) rebuildAfterRows() {
+	groups := planner.GroupByDestDir(m.plan)
+	rows := make([]treeRow, 0, len(m.plan.Operations)+len(groups))
+	for _, g := range groups {
+		rows = append(rows, treeRow{isFolder: true, dir: g.Dir})
+		if !m.collapsed[g.Dir] {
+			for _, op := range g.Operations {
+				rows = append(rows, treeRow{isFolder: false, dir: g.Dir, opID: op.ID})
+			}
+		}
+	}
+	m.afterRows = rows
+	if m.afterCursor >= len(m.afterRows) {
+		m.afterCursor = max(0, len(m.afterRows)-1)
+	}
+}
+
+func (m *Model) selectOpRow(opID string) {
+	for i, r := range m.afterRows {
+		if !r.isFolder && r.opID == opID {
+			m.afterCursor = i
+			return
+		}
+	}
+}
+
+func (m *Model) selectFolderRow(dir string) {
+	for i, r := range m.afterRows {
+		if r.isFolder && r.dir == dir {
+			m.afterCursor = i
+			return
+		}
+	}
+}
+
+func (m *Model) syncBeforeFromAfter() {
+	if m.scan == nil || len(m.afterRows) == 0 || m.afterCursor >= len(m.afterRows) {
+		return
+	}
+	row := m.afterRows[m.afterCursor]
+	if row.isFolder {
+		return
+	}
+	op := m.findOp(row.opID)
+	if op == nil {
+		return
+	}
+	for i, e := range m.scan.Entries {
+		if e.RelPath == op.From {
+			m.beforeCursor = i
+			return
+		}
+	}
+}
+
+func (m *Model) syncAfterFromBefore() {
+	if m.scan == nil || len(m.scan.Entries) == 0 || m.beforeCursor >= len(m.scan.Entries) {
+		return
+	}
+	rel := m.scan.Entries[m.beforeCursor].RelPath
+	op := m.findOpByFrom(rel)
+	if op == nil {
+		return
+	}
+	d := planner.DestDir(op.To)
+	if m.collapsed[d] {
+		m.collapsed[d] = false
+		m.rebuildAfterRows()
+	}
+	m.selectOpRow(op.ID)
+}
+
+func (m *Model) paneVisibleLines() int {
+	// Reserve lines for header, borders, reason/status/input bar, and help bar.
+	reserved := 10
+	if m.mode != modeNormal {
+		reserved += 3
+	}
+	v := m.height - reserved
+	if v < 6 {
+		return 6
+	}
+	return v
+}
+
+func (m *Model) adjustScroll() {
+	vis := m.paneVisibleLines()
+	if m.afterCursor < m.afterOffset {
+		m.afterOffset = m.afterCursor
+	} else if m.afterCursor >= m.afterOffset+vis {
+		m.afterOffset = m.afterCursor - vis + 1
+	}
+	if m.beforeCursor < m.beforeOffset {
+		m.beforeOffset = m.beforeCursor
+	} else if m.beforeCursor >= m.beforeOffset+vis {
+		m.beforeOffset = m.beforeCursor - vis + 1
+	}
+}
+
+func (m Model) findOp(id string) *planner.Operation {
+	if m.plan == nil {
+		return nil
+	}
+	for i := range m.plan.Operations {
+		if m.plan.Operations[i].ID == id {
+			return &m.plan.Operations[i]
+		}
+	}
+	return nil
+}
+
+func (m Model) findOpByFrom(rel string) *planner.Operation {
+	if m.plan == nil {
+		return nil
+	}
+	for i := range m.plan.Operations {
+		if m.plan.Operations[i].From == rel {
+			return &m.plan.Operations[i]
+		}
+	}
+	return nil
+}
+
+// View renders the active TUI screen.
+func (m Model) View() string {
+	switch m.state {
+	case StateScanning:
+		return fmt.Sprintf("\n  %s Scanning %s...\n", m.spinner.View(), m.opts.TargetPath)
+	case StatePreflight:
+		return m.viewPreflight()
+	case StatePlanning, StateApplying:
+		return fmt.Sprintf("\n  %s %s\n", m.spinner.View(), m.planningLabel)
+	case StateReview:
+		return m.viewReview()
+	case StateDone:
+		return m.viewDone()
+	case StateError:
+		return m.viewError()
+	default:
+		return ""
+	}
+}
+
+func (m Model) viewPreflight() string {
+	var b strings.Builder
+	b.WriteString("\n")
+	b.WriteString("  " + m.theme.title.Render("tame") + " " + m.theme.meta.Render(m.scan.Root) + "\n\n")
+
+	lines := []string{
+		fmt.Sprintf("Files to analyze : %d eligible (%d skipped/protected)", len(m.scan.Entries), len(m.scan.Skipped)),
+		fmt.Sprintf("Existing folders : %d top-level folders available to reuse", len(m.scan.ExistingDirs)),
+		fmt.Sprintf("Provider / Model : %s", m.opts.EndpointLabel),
+		fmt.Sprintf("Privacy mode     : metadata only (file contents are never read or sent)"),
+		fmt.Sprintf("Estimated tokens : ~%d tokens", m.estimatedTokens),
+	}
+	if m.opts.Prompt != "" {
+		lines = append(lines, fmt.Sprintf("Instruction      : %q", m.opts.Prompt))
+	} else {
+		lines = append(lines, "Instruction      : (auto semantic grouping)")
+	}
+
+	box := m.theme.activeBorder.Width(min(78, max(50, m.width-4))).Render(strings.Join(lines, "\n"))
+	b.WriteString(lipgloss.NewStyle().MarginLeft(2).Render(box) + "\n\n")
+
+	if m.editingPreflight {
+		b.WriteString("  Instruction: " + m.input.View() + "\n")
+		b.WriteString("  " + m.theme.helpBar.Render("[enter] save instruction   [esc] cancel") + "\n")
+	} else {
+		b.WriteString("  " + m.theme.helpBar.Render("[enter] generate plan   [p] edit instruction   [q] quit") + "\n")
+	}
+	return b.String()
+}
+
+func (m Model) viewReview() string {
+	var b strings.Builder
+	stagedValid, stagedBlocked, totalActionable := m.plan.Stats()
+
+	header := fmt.Sprintf("  %s %s  ·  %d files  ·  %s  ·  %d/%d staged",
+		m.theme.title.Render("tame"),
+		m.theme.meta.Render(m.scan.Root),
+		len(m.scan.Entries),
+		m.theme.meta.Render(m.opts.EndpointLabel),
+		stagedValid,
+		totalActionable,
+	)
+	if stagedBlocked > 0 {
+		header += "  ·  " + m.theme.conflictBadge.Render(fmt.Sprintf("%d conflict(s)", stagedBlocked))
+	}
+	b.WriteString(header + "\n")
+
+	isWide := m.width >= 100
+	vis := m.paneVisibleLines()
+
+	if isWide {
+		totalW := max(96, m.width-4)
+		leftW := totalW*42/100 - 2
+		rightW := totalW - leftW - 5
+
+		leftContent := m.renderBeforePane(leftW-4, vis)
+		rightContent := m.renderAfterPane(rightW-4, vis)
+
+		leftStyle, rightStyle := m.theme.dimBorder, m.theme.activeBorder
+		if m.focus == paneBefore {
+			leftStyle, rightStyle = m.theme.activeBorder, m.theme.dimBorder
+		}
+
+		leftBox := leftStyle.Width(leftW).Render(leftContent)
+		rightBox := rightStyle.Width(rightW).Render(rightContent)
+		b.WriteString("  " + lipgloss.JoinHorizontal(lipgloss.Top, leftBox, " ", rightBox) + "\n")
+	} else {
+		tabBefore := m.theme.tabInactive.Render("Before")
+		tabAfter := m.theme.tabInactive.Render("After")
+		if m.focus == paneBefore {
+			tabBefore = m.theme.tabActive.Render("Before")
+		} else {
+			tabAfter = m.theme.tabActive.Render("After")
+		}
+		b.WriteString("  " + tabBefore + "  " + m.theme.dimText.Render("|") + "  " + tabAfter + "  " + m.theme.dimText.Render("(tab to switch)") + "\n")
+
+		paneW := max(44, m.width-4)
+		var content string
+		if m.focus == paneBefore {
+			content = m.renderBeforePane(paneW-4, vis)
+		} else {
+			content = m.renderAfterPane(paneW-4, vis)
+		}
+		b.WriteString("  " + m.theme.activeBorder.Width(paneW).Render(content) + "\n")
+	}
+
+	// Reason line for currently focused item.
+	if reason := m.currentReasonLine(); reason != "" {
+		b.WriteString("  " + m.theme.meta.Render("reason: "+truncateStr(reason, max(30, m.width-12))) + "\n")
+	}
+
+	// Inline editor / refinement confirmation box.
+	switch m.mode {
+	case modeEditFile:
+		label := "Edit destination folder"
+		if m.opts.PlanOpts.AllowRename {
+			label = "Edit destination path"
+		}
+		var eb strings.Builder
+		eb.WriteString(m.theme.paneTitle.Render(label) + ": " + m.input.View())
+		if m.editLiveErr != "" {
+			eb.WriteString("\n" + m.theme.statusErr.Render("error: "+m.editLiveErr))
+		} else if m.editLiveDest != "" {
+			eb.WriteString("\n" + m.theme.dimText.Render("→ "+m.editLiveDest))
+		}
+		b.WriteString("  " + m.theme.inputBox.Width(max(44, m.width-6)).Render(eb.String()) + "\n")
+
+	case modeEditFolder:
+		var eb strings.Builder
+		eb.WriteString(m.theme.paneTitle.Render(fmt.Sprintf("Rename folder %s/ →", m.editOldDir)) + " " + m.input.View())
+		if m.editLiveErr != "" {
+			eb.WriteString("\n" + m.theme.statusErr.Render("error: "+m.editLiveErr))
+		}
+		b.WriteString("  " + m.theme.inputBox.Width(max(44, m.width-6)).Render(eb.String()) + "\n")
+
+	case modeReplanInput:
+		eb := m.theme.paneTitle.Render("Re-plan instruction") + ": " + m.input.View()
+		b.WriteString("  " + m.theme.inputBox.Width(max(44, m.width-6)).Render(eb) + "\n")
+
+	case modeReplanConfirm:
+		msg := fmt.Sprintf("Send refinement %q (~%d tokens; manual edits preserved)?  [enter] send   [esc] cancel", m.pendingRefineStr, m.refineEstTokens)
+		b.WriteString("  " + m.theme.inputBox.Width(max(44, m.width-6)).Render(m.theme.statusWarn.Render(msg)) + "\n")
+	}
+
+	if m.statusMsg != "" {
+		st := m.theme.statusOK
+		if m.statusIsErr {
+			st = m.theme.statusErr
+		}
+		b.WriteString("  " + st.Render(truncateStr(m.statusMsg, max(30, m.width-4))) + "\n")
+	}
+
+	help := "[↑/↓] move  [space] toggle  [e] edit dest  [r] re-plan  [a] all  [tab] pane  [enter] apply  [q] quit"
+	if m.mode == modeEditFile || m.mode == modeEditFolder || m.mode == modeReplanInput {
+		help = "[enter] confirm  [esc] cancel"
+	}
+	b.WriteString("  " + m.theme.helpBar.Render(truncateStr(help, max(30, m.width-4))) + "\n")
+	return b.String()
+}
+
+func (m Model) renderBeforePane(innerW int, vis int) string {
+	var b strings.Builder
+	titleStyle := m.theme.paneTitleDim
+	if m.focus == paneBefore {
+		titleStyle = m.theme.paneTitle
+	}
+	b.WriteString(titleStyle.Render(fmt.Sprintf("Before (current · %d)", len(m.scan.Entries))) + "\n")
+
+	start := m.beforeOffset
+	end := min(len(m.scan.Entries), start+vis)
+	for i := start; i < end; i++ {
+		e := m.scan.Entries[i]
+		sizeStr := formatBytes(e.SizeBytes)
+		nameMax := max(10, innerW-len(sizeStr)-5)
+		prefix := "  "
+		if i == m.beforeCursor {
+			prefix = "▸ "
+		}
+
+		op := m.findOpByFrom(e.RelPath)
+		marker := " "
+		if op != nil && op.Selected && op.Status == planner.StatusValid {
+			marker = "→"
+		} else if op != nil && (op.Status == planner.StatusConflict || op.Status == planner.StatusInvalid) {
+			marker = "!"
+		}
+
+		name := truncateStr(e.RelPath, nameMax)
+		pad := max(1, innerW-len([]rune(prefix))-len([]rune(marker))-1-len([]rune(name))-len(sizeStr))
+		line := fmt.Sprintf("%s%s %s%s%s", prefix, marker, name, strings.Repeat(" ", pad), m.theme.dimText.Render(sizeStr))
+		if i == m.beforeCursor {
+			line = m.theme.cursorRow.Render(line)
+		}
+		b.WriteString(line + "\n")
+	}
+	for i := end - start; i < vis; i++ {
+		b.WriteString("\n")
+	}
+	return strings.TrimRight(b.String(), "\n")
+}
+
+func (m Model) renderAfterPane(innerW int, vis int) string {
+	var b strings.Builder
+	titleStyle := m.theme.paneTitleDim
+	if m.focus == paneAfter {
+		titleStyle = m.theme.paneTitle
+	}
+	b.WriteString(titleStyle.Render("After (proposed)") + "\n")
+
+	if len(m.afterRows) == 0 {
+		b.WriteString(m.theme.dimText.Render("  (no proposed changes)"))
+		return b.String()
+	}
+
+	start := m.afterOffset
+	end := min(len(m.afterRows), start+vis)
+	for i := start; i < end; i++ {
+		row := m.afterRows[i]
+		isCur := i == m.afterCursor
+		prefix := "  "
+		if isCur {
+			prefix = "▸ "
+		}
+
+		var line string
+		if row.isFolder {
+			caret := "▾"
+			if m.collapsed[row.dir] {
+				caret = "▸"
+			}
+			label := row.dir + "/"
+			if row.dir == "." {
+				label = "./ (root)"
+			}
+			count := m.countFolderOps(row.dir)
+			raw := fmt.Sprintf("%s%s %s (%d)", prefix, caret, label, count)
+			line = m.theme.folderRow.Render(truncateStr(raw, innerW))
+		} else {
+			op := m.findOp(row.opID)
+			if op == nil {
+				continue
+			}
+			check := m.theme.unstagedCheck.Render("[ ]")
+			if op.Status == planner.StatusConflict || op.Status == planner.StatusInvalid {
+				check = m.theme.conflictBadge.Render("[!]")
+			} else if op.Status == planner.StatusNoOp {
+				check = m.theme.noopText.Render("[·]")
+			} else if op.Selected {
+				check = m.theme.stagedCheck.Render("[x]")
+			}
+
+			displayName := path.Base(op.To)
+			if m.opts.PlanOpts.AllowRename && path.Base(op.From) != path.Base(op.To) {
+				displayName = fmt.Sprintf("%s → %s", path.Base(op.From), path.Base(op.To))
+			}
+
+			var badge string
+			switch {
+			case op.Status == planner.StatusConflict || op.Status == planner.StatusInvalid:
+				badge = " " + m.theme.conflictBadge.Render("("+op.Warning+")")
+			case op.Status == planner.StatusNoOp:
+				badge = " " + m.theme.noopText.Render("(unchanged)")
+			case !op.Selected:
+				badge = " " + m.theme.dimText.Render("(skipped)")
+			case op.UserEdited:
+				badge = " " + m.theme.editedBadge.Render("[edited]")
+			}
+
+			nameBudget := max(12, innerW-18)
+			line = fmt.Sprintf("%s  %s %s%s", prefix, check, truncateStr(displayName, nameBudget), badge)
+		}
+
+		if isCur {
+			line = m.theme.cursorRow.Render(line)
+		}
+		b.WriteString(line + "\n")
+	}
+	for i := end - start; i < vis; i++ {
+		b.WriteString("\n")
+	}
+	return strings.TrimRight(b.String(), "\n")
+}
+
+func (m Model) countFolderOps(dir string) int {
+	n := 0
+	for _, op := range m.plan.Operations {
+		if planner.DestDir(op.To) == dir {
+			n++
+		}
+	}
+	return n
+}
+
+func (m Model) currentReasonLine() string {
+	if len(m.afterRows) == 0 || m.afterCursor >= len(m.afterRows) {
+		return m.plan.Summary
+	}
+	row := m.afterRows[m.afterCursor]
+	if row.isFolder {
+		return m.plan.Summary
+	}
+	if op := m.findOp(row.opID); op != nil {
+		if op.Warning != "" {
+			return fmt.Sprintf("%s (%s)", op.Reason, op.Warning)
+		}
+		return op.Reason
+	}
+	return m.plan.Summary
+}
+
+func (m Model) viewDone() string {
+	var b strings.Builder
+	b.WriteString("\n")
+	if m.tx == nil {
+		b.WriteString("  " + m.theme.statusOK.Render("Done") + " · " + m.statusMsg + "\n\n")
+		b.WriteString("  " + m.theme.helpBar.Render("[enter/q] exit") + "\n")
+		return b.String()
+	}
+
+	lines := []string{
+		m.theme.statusOK.Render(fmt.Sprintf("✓ Organized %d file(s)", len(m.tx.Moves))),
+		fmt.Sprintf("Created directories : %d", len(m.tx.CreatedDirs)),
+		fmt.Sprintf("Transaction ID      : %s", m.tx.ID),
+		"",
+		m.theme.paneTitle.Render("Undo anytime: ") + fmt.Sprintf("tame undo %s", m.tx.ID),
+	}
+	box := m.theme.activeBorder.Width(min(74, max(48, m.width-4))).Render(strings.Join(lines, "\n"))
+	b.WriteString(lipgloss.NewStyle().MarginLeft(2).Render(box) + "\n\n")
+	b.WriteString("  " + m.theme.helpBar.Render("[enter/q] exit") + "\n")
+	return b.String()
+}
+
+func (m Model) viewError() string {
+	var b strings.Builder
+	b.WriteString("\n")
+	box := m.theme.dimBorder.Width(min(74, max(48, m.width-4))).Render(
+		m.theme.statusErr.Render("Error") + "\n\n" + m.errMsg,
+	)
+	b.WriteString(lipgloss.NewStyle().MarginLeft(2).Render(box) + "\n\n")
+	b.WriteString("  " + m.theme.helpBar.Render("[enter/q] exit") + "\n")
+	return b.String()
+}
+
+// State returns the current TUI state (exported for testing).
+func (m Model) State() State {
+	return m.state
+}
+
+// Transaction returns the completed transaction if applied.
+func (m Model) Transaction() *history.Transaction {
+	return m.tx
+}
