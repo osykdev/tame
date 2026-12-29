@@ -2,6 +2,7 @@ package tui
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -55,6 +56,18 @@ func keyMsg(k string) tea.KeyMsg {
 		return tea.KeyMsg{Type: tea.KeyLeft}
 	case "right":
 		return tea.KeyMsg{Type: tea.KeyRight}
+	case "pgup":
+		return tea.KeyMsg{Type: tea.KeyPgUp}
+	case "pgdown":
+		return tea.KeyMsg{Type: tea.KeyPgDown}
+	case "home":
+		return tea.KeyMsg{Type: tea.KeyHome}
+	case "end":
+		return tea.KeyMsg{Type: tea.KeyEnd}
+	case "ctrl+u":
+		return tea.KeyMsg{Type: tea.KeyCtrlU}
+	case "ctrl+d":
+		return tea.KeyMsg{Type: tea.KeyCtrlD}
 	case " ":
 		return tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{' '}}
 	default:
@@ -416,6 +429,54 @@ func TestPlanningElapsedTimerAndEscCancellation(t *testing.T) {
 	m = next.(Model)
 	if m.State() != StatePreflight {
 		t.Fatalf("expected stale planDoneMsg to be ignored, got state=%v", m.State())
+	}
+}
+
+func TestReviewJumpScrollingKeys(t *testing.T) {
+	root := t.TempDir()
+	var ops []planner.RawOperation
+	for i := 0; i < 25; i++ {
+		name := fmt.Sprintf("file_%02d.txt", i)
+		_ = os.WriteFile(filepath.Join(root, name), []byte("x"), 0o644)
+		ops = append(ops, planner.RawOperation{From: name, To: "docs/" + name, Reason: "r"})
+	}
+
+	m := NewModel(Options{
+		TargetPath:    root,
+		ScanOpts:      scanner.Options{},
+		PlanOpts:      planner.DefaultOptions(),
+		Provider:      &fakeProvider{resp: &llm.PlanResponse{Summary: "docs", Operations: ops}},
+		EndpointLabel: "openai/gpt-6-luna",
+		Store:         history.NewStore(t.TempDir()),
+	})
+	next, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: 22})
+	m = next.(Model)
+	next, _ = m.Update(m.scanCmd()())
+	m = next.(Model)
+	next, _ = m.Update(keyMsg("enter"))
+	m = next.(Model)
+	next, _ = m.Update(m.planCmd("", false)())
+	m = next.(Model)
+
+	// pgdown jumps multiple entries down in Before pane
+	next, _ = m.Update(keyMsg("pgdown"))
+	m = next.(Model)
+	if m.beforeCursor < 5 {
+		t.Fatalf("expected pgdown to jump multiple rows, got beforeCursor=%d", m.beforeCursor)
+	}
+
+	// end jumps to last file
+	next, _ = m.Update(keyMsg("end"))
+	m = next.(Model)
+	if m.beforeCursor != 24 {
+		t.Fatalf("expected end to reach last item (24), got %d", m.beforeCursor)
+	}
+
+	// home jumps back to first file
+	next, _ = m.Update(keyMsg("home"))
+	m = next.(Model)
+	if m.beforeCursor != 0 {
+		t.Fatalf("expected home to return to 0, got %d", m.beforeCursor)
 	}
 }
 

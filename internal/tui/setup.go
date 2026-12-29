@@ -78,6 +78,7 @@ var providerPresets = []providerPreset{
 }
 
 type discoveredModelsMsg struct {
+	seq        int
 	providerID string
 	baseURL    string
 	models     []llm.ModelInfo
@@ -98,6 +99,7 @@ type setupState struct {
 	filtering      bool
 	filterQuery    string
 	loadingModels  bool
+	fetchSeq       int
 	fetchErr       string
 	errText        string
 	fromHome       bool
@@ -135,16 +137,18 @@ func (m *Model) enterModelSelection() tea.Cmd {
 	m.setup.modelCursor = 0
 	m.setup.modelOffset = 0
 	m.setup.loadingModels = true
+	m.setup.fetchSeq++
+	seq := m.setup.fetchSeq
 	m.input.EchoMode = textinput.EchoNormal
 	m.input.Blur()
 
 	return tea.Batch(
 		m.spinner.Tick,
-		m.fetchModelsCmd(m.setup.selectedPreset.ID, m.setup.baseURL, m.setup.apiKey),
+		m.fetchModelsCmd(seq, m.setup.selectedPreset.ID, m.setup.baseURL, m.setup.apiKey),
 	)
 }
 
-func (m Model) fetchModelsCmd(providerID, baseURL, apiKey string) tea.Cmd {
+func (m Model) fetchModelsCmd(seq int, providerID, baseURL, apiKey string) tea.Cmd {
 	fetcher := m.opts.ListModels
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
@@ -160,6 +164,7 @@ func (m Model) fetchModelsCmd(providerID, baseURL, apiKey string) tea.Cmd {
 			models, err = llm.ListModels(ctx, providerID, baseURL, apiKey, nil)
 		}
 		return discoveredModelsMsg{
+			seq:        seq,
 			providerID: providerID,
 			baseURL:    baseURL,
 			models:     models,
@@ -221,6 +226,9 @@ func (m Model) handleDiscoveredModels(msg discoveredModelsMsg) (tea.Model, tea.C
 	if m.state != StateSetup || m.setup.step != setupStepModel {
 		return m, nil
 	}
+	if msg.seq != 0 && msg.seq != m.setup.fetchSeq {
+		return m, nil
+	}
 	if msg.providerID != m.setup.selectedPreset.ID || msg.baseURL != m.setup.baseURL {
 		return m, nil
 	}
@@ -266,7 +274,7 @@ func (m Model) handleSetupKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		case "q", "esc":
 			if m.setup.fromHome {
 				m.state = StateHome
-				return m, logoTickCmd()
+				return m, m.startLogoTick()
 			}
 			return m, tea.Quit
 		case "up", "k":
@@ -455,6 +463,36 @@ func (m Model) handleSetupKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				m.adjustModelScroll()
 			}
 			return m, nil
+		case "pgup", "ctrl+u":
+			vis := m.modelListVisibleRows()
+			step := max(1, vis-1)
+			if key == "ctrl+u" {
+				step = max(1, vis/2)
+			}
+			m.setup.modelCursor = max(0, m.setup.modelCursor-step)
+			m.adjustModelScroll()
+			return m, nil
+		case "pgdown", "ctrl+d":
+			if len(m.setup.filteredModels) > 0 {
+				vis := m.modelListVisibleRows()
+				step := max(1, vis-1)
+				if key == "ctrl+d" {
+					step = max(1, vis/2)
+				}
+				m.setup.modelCursor = min(len(m.setup.filteredModels)-1, m.setup.modelCursor+step)
+				m.adjustModelScroll()
+			}
+			return m, nil
+		case "home":
+			m.setup.modelCursor = 0
+			m.adjustModelScroll()
+			return m, nil
+		case "end":
+			if len(m.setup.filteredModels) > 0 {
+				m.setup.modelCursor = len(m.setup.filteredModels) - 1
+				m.adjustModelScroll()
+			}
+			return m, nil
 		case "/":
 			if !m.setup.loadingModels && len(m.setup.allModels) > 0 {
 				m.setup.filtering = true
@@ -488,7 +526,7 @@ func (m Model) handleSetupKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				m.setup.step = setupStepCustomModel
 				m.setup.errText = ""
 				m.input.EchoMode = textinput.EchoNormal
-				m.input.Placeholder = "e.g. gpt-4o-mini or gemini-2.5-flash"
+				m.input.Placeholder = "e.g. gpt-6-luna or gemini-3.8-flash"
 				m.input.SetValue(m.currentConfiguredModelForBaseURL(m.setup.baseURL))
 				m.input.Focus()
 				return m, textinput.Blink
@@ -592,7 +630,7 @@ func (m Model) finishSetup() (tea.Model, tea.Cmd) {
 	m.homeNotice = fmt.Sprintf("✓ Connected %s (saved to config)", m.opts.EndpointLabel)
 	m.launchedFromHome = true
 	m.state = StateHome
-	return m, logoTickCmd()
+	return m, m.startLogoTick()
 }
 
 func (m Model) viewSetup() string {
@@ -602,7 +640,7 @@ func (m Model) viewSetup() string {
 	if m.setup.fromHome {
 		subtitle = "LLM & Provider Settings · Live model discovery from API."
 	}
-	b.WriteString(renderLogoHeader(m.logoFrame, subtitle, "", "") + "\n\n")
+	b.WriteString(renderLogoHeader(m.logoFrame, m.opts.Version, subtitle, "", "") + "\n\n")
 
 	boxW := min(82, max(54, m.width-4))
 	innerW := boxW - 4

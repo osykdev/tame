@@ -153,6 +153,7 @@ type Model struct {
 	updateInfo       *updater.CheckResult
 	wantUpdate       bool
 	logoFrame        int
+	logoTickID       int
 	setup            setupState
 	picker           folderPickerState
 	histView         historyViewState
@@ -205,9 +206,11 @@ func NewModel(opts Options) Model {
 			resume = opts.TargetPath
 		}
 		m.enterSetup(false, resume)
+		m.logoTickID = 1
 	} else if opts.StartMode == StartHome {
 		m.state = StateHome
 		m.launchedFromHome = true
+		m.logoTickID = 1
 	}
 
 	return m
@@ -226,17 +229,22 @@ func Run(opts Options) (Model, error) {
 	return Model{}, nil
 }
 
+func (m *Model) startLogoTick() tea.Cmd {
+	m.logoTickID++
+	return logoTickCmd(m.logoTickID)
+}
+
 func (m Model) Init() tea.Cmd {
 	switch m.state {
 	case StateScanning:
 		return tea.Batch(m.spinner.Tick, m.scanCmd())
 	case StateHome:
 		if m.opts.CheckUpdate != nil {
-			return tea.Batch(logoTickCmd(), m.checkUpdateCmd(false))
+			return tea.Batch(logoTickCmd(m.logoTickID), m.checkUpdateCmd(false))
 		}
-		return logoTickCmd()
+		return logoTickCmd(m.logoTickID)
 	case StateSetup:
-		return logoTickCmd()
+		return logoTickCmd(m.logoTickID)
 	default:
 		return nil
 	}
@@ -360,9 +368,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case logoTickMsg:
-		if m.state == StateHome || m.state == StateSetup {
+		if msg.id == m.logoTickID && (m.state == StateHome || m.state == StateSetup) {
 			m.logoFrame++
-			return m, logoTickCmd()
+			return m, logoTickCmd(msg.id)
 		}
 		return m, nil
 
@@ -527,13 +535,13 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if key == "b" || (key == "esc" && m.launchedFromHome) {
 			if m.launchedFromHome {
 				m.resetToHome()
-				return m, logoTickCmd()
+				return m, m.startLogoTick()
 			}
 		}
 		if key == "q" || key == "enter" || key == "esc" {
 			if m.launchedFromHome && key == "enter" {
 				m.resetToHome()
-				return m, logoTickCmd()
+				return m, m.startLogoTick()
 			}
 			return m, tea.Quit
 		}
@@ -598,7 +606,7 @@ func (m Model) handlePreflightKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "esc":
 		if m.launchedFromHome {
 			m.resetToHome()
-			return m, logoTickCmd()
+			return m, m.startLogoTick()
 		}
 		return m, tea.Quit
 	case "p":

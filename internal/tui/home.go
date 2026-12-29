@@ -108,7 +108,7 @@ func (m Model) handleHomeKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case "s", "S":
 		m.enterSetup(true, "")
-		return m, logoTickCmd()
+		return m, m.startLogoTick()
 	case "u", "U":
 		if m.updateInfo != nil && m.updateInfo.UpdateAvailable {
 			m.wantUpdate = true
@@ -145,7 +145,7 @@ func (m Model) activateHomeIndex(idx int) (tea.Model, tea.Cmd) {
 		return m, nil
 	case "settings":
 		m.enterSetup(true, "")
-		return m, logoTickCmd()
+		return m, m.startLogoTick()
 	case "quit":
 		return m, tea.Quit
 	}
@@ -159,6 +159,7 @@ func (m Model) viewHome() string {
 	statusBadge := m.theme.dimText.Render("LLM: ") + m.theme.statusOK.Render(m.opts.EndpointLabel)
 	b.WriteString(renderLogoHeader(
 		m.logoFrame,
+		m.opts.Version,
 		"Tame chaotic folders with Git-style safety.",
 		"Metadata only · Interactive diff · Guaranteed undo",
 		statusBadge,
@@ -353,6 +354,40 @@ func (m Model) handleFolderPickerKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				}
 			}
 			return m, nil
+		case "pgup", "ctrl+u":
+			step := max(1, vis-1)
+			if key == "ctrl+u" {
+				step = max(1, vis/2)
+			}
+			m.picker.cursor = max(0, m.picker.cursor-step)
+			if m.picker.cursor < m.picker.offset {
+				m.picker.offset = m.picker.cursor
+			}
+			return m, nil
+		case "pgdown", "ctrl+d":
+			step := max(1, vis-1)
+			if key == "ctrl+d" {
+				step = max(1, vis/2)
+			}
+			if len(items) > 0 {
+				m.picker.cursor = min(len(items)-1, m.picker.cursor+step)
+				if m.picker.cursor >= m.picker.offset+vis {
+					m.picker.offset = m.picker.cursor - vis + 1
+				}
+			}
+			return m, nil
+		case "home":
+			m.picker.cursor = 0
+			m.picker.offset = 0
+			return m, nil
+		case "end":
+			if len(items) > 0 {
+				m.picker.cursor = len(items) - 1
+				if m.picker.cursor >= m.picker.offset+vis {
+					m.picker.offset = m.picker.cursor - vis + 1
+				}
+			}
+			return m, nil
 		case "s":
 			m.opts.TargetPath = m.picker.currentDir
 			m.launchedFromHome = true
@@ -386,7 +421,7 @@ func (m Model) handleFolderPickerKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch key {
 	case "esc", "q":
 		m.state = StateHome
-		return m, logoTickCmd()
+		return m, m.startLogoTick()
 	case "up", "k":
 		if m.picker.cursor > 0 {
 			m.picker.cursor--
@@ -527,7 +562,7 @@ func (m Model) handleHistoryKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch key {
 	case "esc", "q":
 		m.state = StateHome
-		return m, logoTickCmd()
+		return m, m.startLogoTick()
 	case "up", "k":
 		if m.histView.cursor > 0 {
 			m.histView.cursor--
@@ -536,6 +571,22 @@ func (m Model) handleHistoryKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "down", "j":
 		if m.histView.cursor < len(m.histView.txs)-1 {
 			m.histView.cursor++
+		}
+		return m, nil
+	case "pgup", "ctrl+u", "home":
+		if key == "home" {
+			m.histView.cursor = 0
+		} else {
+			m.histView.cursor = max(0, m.histView.cursor-5)
+		}
+		return m, nil
+	case "pgdown", "ctrl+d", "end":
+		if len(m.histView.txs) > 0 {
+			if key == "end" {
+				m.histView.cursor = len(m.histView.txs) - 1
+			} else {
+				m.histView.cursor = min(len(m.histView.txs)-1, m.histView.cursor+5)
+			}
 		}
 		return m, nil
 	case "u", "enter":

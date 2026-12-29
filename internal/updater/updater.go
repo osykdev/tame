@@ -346,10 +346,19 @@ func PerformUpdate(ctx context.Context, currentVersion string, opts UpdateOption
 }
 
 func defaultBrewUpgrade(ctx context.Context, stdout, stderr io.Writer) error {
-	cmd := exec.CommandContext(ctx, "brew", "upgrade", DefaultHomebrewFormula)
-	cmd.Stdout = stdout
-	cmd.Stderr = stderr
-	return cmd.Run()
+	// Refresh local Homebrew tap metadata first so HOMEBREW_NO_AUTO_UPDATE or
+	// cooldown intervals never mask a newly published release.
+	updateCmd := exec.CommandContext(ctx, "brew", "update")
+	updateCmd.Stdout = stdout
+	updateCmd.Stderr = stderr
+	if err := updateCmd.Run(); err != nil {
+		return fmt.Errorf("brew update: %w", err)
+	}
+
+	upgradeCmd := exec.CommandContext(ctx, "brew", "upgrade", DefaultHomebrewFormula)
+	upgradeCmd.Stdout = stdout
+	upgradeCmd.Stderr = stderr
+	return upgradeCmd.Run()
 }
 
 // SelfUpdateBinary downloads the release tarball + checksums.txt, verifies SHA-256,

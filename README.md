@@ -123,6 +123,7 @@ tame history         # inspect past transactions
 |---|---|
 | `←/→` or `h/l` | Switch between the 3 proposed organization strategies (`1/3`, `2/3`, `3/3`) |
 | `↑/↓` or `j/k` | Move cursor (Before & After panes stay synchronized across all 3 strategies) |
+| `PgUp/PgDn` or `Ctrl+U/D` | Jump-scroll long file, model, or folder lists (`Home`/`End` for top/bottom) |
 | `Space` | Stage/unstage a file or an entire destination folder |
 | `c` | Collapse / expand a destination folder |
 | `a` | Toggle all valid moves |

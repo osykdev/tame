@@ -8,7 +8,9 @@ import (
 	"github.com/charmbracelet/lipgloss"
 )
 
-type logoTickMsg time.Time
+type logoTickMsg struct {
+	id int
+}
 
 const logoTickInterval = 110 * time.Millisecond
 
@@ -47,9 +49,9 @@ var logoPaletteLight = []string{
 	"#4F46E5",
 }
 
-func logoTickCmd() tea.Cmd {
-	return tea.Tick(logoTickInterval, func(t time.Time) tea.Msg {
-		return logoTickMsg(t)
+func logoTickCmd(id int) tea.Cmd {
+	return tea.Tick(logoTickInterval, func(_ time.Time) tea.Msg {
+		return logoTickMsg{id: id}
 	})
 }
 
@@ -83,17 +85,36 @@ func renderAnimatedLogo(frame int) string {
 	return strings.Join(out, "\n")
 }
 
+func formatVersionBadge(version string) string {
+	v := strings.TrimSpace(version)
+	if v == "" {
+		return ""
+	}
+	if strings.EqualFold(v, "dev") {
+		return "dev"
+	}
+	if !strings.HasPrefix(v, "v") {
+		return "v" + v
+	}
+	return v
+}
+
 // renderLogoHeader joins the animated ASCII logo with right-side metadata lines (Mole style).
-func renderLogoHeader(frame int, subtitle string, metaLine string, statusLine string) string {
+func renderLogoHeader(frame int, version string, subtitle string, metaLine string, statusLine string) string {
 	logo := renderAnimatedLogo(frame)
 
 	urlStyle := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.AdaptiveColor{Light: "#2563EB", Dark: "#60A5FA"})
 	subStyle := lipgloss.NewStyle().Foreground(lipgloss.AdaptiveColor{Light: "#059669", Dark: "#86EFAC"})
 	dimStyle := lipgloss.NewStyle().Foreground(lipgloss.AdaptiveColor{Light: "#6B7280", Dark: "#9CA3AF"})
 
+	titleLine := urlStyle.Render("github.com/osykdev/tame")
+	if badge := formatVersionBadge(version); badge != "" {
+		titleLine += "  " + dimStyle.Render(badge)
+	}
+
 	rightLines := []string{
 		"",
-		urlStyle.Render("github.com/osykdev/tame"),
+		titleLine,
 		subStyle.Render(subtitle),
 	}
 	if metaLine != "" {

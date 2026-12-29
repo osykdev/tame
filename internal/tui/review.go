@@ -30,7 +30,7 @@ func (m Model) handleReviewKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "esc":
 		if m.launchedFromHome {
 			m.resetToHome()
-			return m, logoTickCmd()
+			return m, m.startLogoTick()
 		}
 		return m, tea.Quit
 
@@ -68,6 +68,64 @@ func (m Model) handleReviewKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				m.beforeCursor++
 				m.syncAfterFromBefore()
 			}
+		}
+		m.adjustScroll()
+		return m, nil
+
+	case "pgup", "ctrl+u":
+		vis := m.paneVisibleLines()
+		step := max(1, vis-1)
+		if msg.String() == "ctrl+u" {
+			step = max(1, vis/2)
+		}
+		if m.focus == paneAfter {
+			m.afterCursor = max(0, m.afterCursor-step)
+			m.syncBeforeFromAfter()
+		} else {
+			m.beforeCursor = max(0, m.beforeCursor-step)
+			m.syncAfterFromBefore()
+		}
+		m.adjustScroll()
+		return m, nil
+
+	case "pgdown", "ctrl+d":
+		vis := m.paneVisibleLines()
+		step := max(1, vis-1)
+		if msg.String() == "ctrl+d" {
+			step = max(1, vis/2)
+		}
+		if m.focus == paneAfter {
+			if len(m.afterRows) > 0 {
+				m.afterCursor = min(len(m.afterRows)-1, m.afterCursor+step)
+				m.syncBeforeFromAfter()
+			}
+		} else if m.scan != nil && len(m.scan.Entries) > 0 {
+			m.beforeCursor = min(len(m.scan.Entries)-1, m.beforeCursor+step)
+			m.syncAfterFromBefore()
+		}
+		m.adjustScroll()
+		return m, nil
+
+	case "home":
+		if m.focus == paneAfter {
+			m.afterCursor = 0
+			m.syncBeforeFromAfter()
+		} else {
+			m.beforeCursor = 0
+			m.syncAfterFromBefore()
+		}
+		m.adjustScroll()
+		return m, nil
+
+	case "end":
+		if m.focus == paneAfter {
+			if len(m.afterRows) > 0 {
+				m.afterCursor = len(m.afterRows) - 1
+				m.syncBeforeFromAfter()
+			}
+		} else if m.scan != nil && len(m.scan.Entries) > 0 {
+			m.beforeCursor = len(m.scan.Entries) - 1
+			m.syncAfterFromBefore()
 		}
 		m.adjustScroll()
 		return m, nil

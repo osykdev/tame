@@ -78,7 +78,7 @@ func TestFirstRunOpenAISetupSavesConfigAndOpensHomeMenu(t *testing.T) {
 	}
 
 	// Deliver live API models response
-	fetchMsg := m.fetchModelsCmd(m.setup.selectedPreset.ID, m.setup.baseURL, m.setup.apiKey)()
+	fetchMsg := m.fetchModelsCmd(m.setup.fetchSeq, m.setup.selectedPreset.ID, m.setup.baseURL, m.setup.apiKey)()
 	next, _ = m.Update(fetchMsg)
 	m = next.(Model)
 	if m.setup.loadingModels || len(m.setup.allModels) != 3 {
@@ -129,7 +129,7 @@ func TestFirstRunOpenAISetupSavesConfigAndOpensHomeMenu(t *testing.T) {
 		t.Fatalf("expected saved key to skip setupStepAPIKey straight to setupStepModel, got %v", m.setup.step)
 	}
 	// Deliver live models again -> current model gpt-4.1-mini must be pre-selected!
-	fetchMsg = m.fetchModelsCmd(m.setup.selectedPreset.ID, m.setup.baseURL, m.setup.apiKey)()
+	fetchMsg = m.fetchModelsCmd(m.setup.fetchSeq, m.setup.selectedPreset.ID, m.setup.baseURL, m.setup.apiKey)()
 	next, _ = m.Update(fetchMsg)
 	m = next.(Model)
 	if !strings.Contains(m.View(), "(current)") || m.setup.filteredModels[m.setup.modelCursor].ID != "gpt-4.1-mini" {
@@ -163,7 +163,7 @@ func TestFirstRunOpenAISetupSavesConfigAndOpensHomeMenu(t *testing.T) {
 
 	// Verify logo shimmer tick advances animation frame cleanly
 	prevFrame := m.logoFrame
-	next, cmd := m.Update(logoTickMsg(time.Now()))
+	next, cmd := m.Update(logoTickMsg{id: m.logoTickID})
 	m = next.(Model)
 	if m.logoFrame != prevFrame+1 || cmd == nil {
 		t.Fatalf("expected logoFrame to increment and reschedule tick, got frame=%d cmd=%v", m.logoFrame, cmd)
@@ -384,5 +384,59 @@ func TestHomeUpdateBannerAndManualHotkey(t *testing.T) {
 	m = next.(Model)
 	if !m.WantUpdate() {
 		t.Fatal("expected pressing 'u' with available update to set WantUpdate=true")
+	}
+}
+
+func TestLogoTickDoesNotMultiplyAcrossSettingsRoundTripsAndShowsVersion(t *testing.T) {
+	m := NewModel(Options{
+		StartMode:     StartHome,
+		NeedsSetup:    false,
+		Version:       "0.1.3",
+		ConfigPath:    filepath.Join(t.TempDir(), "config.yaml"),
+		Config:        config.Default(),
+		Provider:      &fakeProvider{},
+		EndpointLabel: "openai/gpt-6-luna",
+		Store:         history.NewStore(t.TempDir()),
+	})
+
+	if !strings.Contains(m.View(), "v0.1.3") {
+		t.Fatalf("expected version badge v0.1.3 in home logo header:\n%s", m.View())
+	}
+
+	initialID := m.logoTickID
+
+	// Enter menu 4 (LLM & Settings) and return to Home twice.
+	for i := 0; i < 2; i++ {
+		next, _ := m.Update(keyMsg("4"))
+		m = next.(Model)
+		if m.State() != StateSetup {
+			t.Fatalf("expected StateSetup on key '4', got %v", m.State())
+		}
+		next, _ = m.Update(keyMsg("esc"))
+		m = next.(Model)
+		if m.State() != StateHome {
+			t.Fatalf("expected StateHome on esc, got %v", m.State())
+		}
+	}
+
+	if m.logoTickID <= initialID {
+		t.Fatalf("expected logoTickID to advance across transitions, initial=%d current=%d", initialID, m.logoTickID)
+	}
+
+	// Any stale tick from before or mid-transition must be ignored and must NOT reschedule.
+	frameBefore := m.logoFrame
+	for staleID := initialID; staleID < m.logoTickID; staleID++ {
+		next, cmd := m.Update(logoTickMsg{id: staleID})
+		m = next.(Model)
+		if m.logoFrame != frameBefore || cmd != nil {
+			t.Fatalf("stale logoTickMsg{id:%d} should be dropped without advancing frame or rescheduling (frame=%d, cmd=%v)", staleID, m.logoFrame, cmd)
+		}
+	}
+
+	// Only the active generation ID advances the frame once and reschedules.
+	next, cmd := m.Update(logoTickMsg{id: m.logoTickID})
+	m = next.(Model)
+	if m.logoFrame != frameBefore+1 || cmd == nil {
+		t.Fatalf("active logoTickMsg{id:%d} should advance frame once and reschedule (frame=%d, cmd=%v)", m.logoTickID, m.logoFrame, cmd)
 	}
 }

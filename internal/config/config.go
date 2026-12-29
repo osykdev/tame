@@ -16,7 +16,7 @@ import (
 const (
 	DefaultProvider = "openai-compatible"
 	DefaultBaseURL  = "https://api.openai.com/v1"
-	DefaultModel    = "gpt-4o-mini"
+	DefaultModel    = "gpt-6-luna"
 )
 
 // Config holds tame's LLM provider and safety configuration.
