@@ -1,0 +1,195 @@
+package planner
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/osykdev/tame/internal/scanner"
+	"golang.org/x/text/unicode/norm"
+)
+
+func writeFixture(t *testing.T, path string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.WriteFile(path, []byte("x"), 0o644); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+}
+
+func TestBuildPlanSecurityAndGuards(t *testing.T) {
+	root := t.TempDir()
+	writeFixture(t, filepath.Join(root, "invoice.pdf"))
+	writeFixture(t, filepath.Join(root, "photo.png"))
+	writeFixture(t, filepath.Join(root, "already.txt"))
+	writeFixture(t, filepath.Join(root, "existing", "keep.pdf"))
+
+	scan, err := scanner.Scan(root, scanner.Options{})
+	if err != nil {
+		t.Fatalf("Scan: %v", err)
+	}
+
+	raw := []RawOperation{
+		// Path traversal -> invalid
+		{From: "photo.png", To: "../outside/photo.png", Reason: "bad"},
+		// Rename attempt with AllowRename=false -> filename preserved automatically
+		{From: "invoice.pdf", To: "finance/renamed_invoice.pdf", Reason: "grouped"},
+		// No-op -> StatusNoOp and unselected
+		{From: "already.txt", To: "already.txt", Reason: "stay"},
+		// Hallucinated file -> ignored with warning
+		{From: "ghost.pdf", To: "docs/ghost.pdf", Reason: "hallucinated"},
+	}
+
+	plan := BuildPlan(scan, "summary", "", raw, Options{AllowRename: false, CaseInsensitive: true})
+	if len(plan.Warnings) == 0 {
+		t.Fatal("expected warning for hallucinated file")
+	}
+
+	byFrom := map[string]Operation{}
+	for _, op := range plan.Operations {
+		byFrom[op.From] = op
+	}
+
+	if op := byFrom["photo.png"]; op.Status != StatusInvalid {
+		t.Errorf("expected photo.png invalid, got %+v", op)
+	}
+	if op := byFrom["invoice.pdf"]; op.Status != StatusValid || op.To != "finance/invoice.pdf" {
+		t.Errorf("expected preserved filename finance/invoice.pdf, got %+v", op)
+	}
+	if op := byFrom["already.txt"]; op.Status != StatusNoOp || op.Selected {
+		t.Errorf("expected already.txt noop+unselected, got %+v", op)
+	}
+}
+
+func TestCollisionDetectionNFCAndCaseInsensitive(t *testing.T) {
+	root := t.TempDir()
+	// Create an existing file on disk in NFD Korean form ("보고서.pdf")
+	nfdName := norm.NFD.String("보고서.pdf")
+	nfcName := norm.NFC.String("보고서.pdf")
+	writeFixture(t, filepath.Join(root, "docs", nfdName))
+	writeFixture(t, filepath.Join(root, "Report.pdf"))
+	writeFixture(t, filepath.Join(root, "report.txt"))
+	writeFixture(t, filepath.Join(root, nfcName))
+
+	scan, err := scanner.Scan(root, scanner.Options{})
+	if err != nil {
+		t.Fatalf("Scan: %v", err)
+	}
+
+	raw := []RawOperation{
+		// Collides with existing NFD file on disk
+		{From: nfcName, To: "docs/" + nfcName, Reason: "move to docs"},
+		// Collides with another staged op case-insensitively (AllowRename=true)
+		{From: "Report.pdf", To: "out/File.pdf", Reason: "a"},
+		{From: "report.txt", To: "out/file.pdf", Reason: "b"},
+	}
+
+	plan := BuildPlan(scan, "s", "", raw, Options{AllowRename: true, CaseInsensitive: true})
+	for _, op := range plan.Operations {
+		if op.Status != StatusConflict {
+			t.Errorf("expected StatusConflict for %+v", op)
+		}
+	}
+
+	// Unchecking one peer op should resolve the peer conflict immediately!
+	var pdfOpID string
+	for _, op := range plan.Operations {
+		if op.From == "Report.pdf" {
+			pdfOpID = op.ID
+		}
+	}
+	ToggleOperation(plan, scan, pdfOpID, Options{AllowRename: true, CaseInsensitive: true})
+
+	for _, op := range plan.Operations {
+		if op.From == "report.txt" && op.Status != StatusValid {
+			t.Errorf("expected report.txt to become valid after peer toggle, got %+v", op)
+		}
+	}
+}
+
+func TestDisallowChainMoves(t *testing.T) {
+	root := t.TempDir()
+	writeFixture(t, filepath.Join(root, "a.txt"))
+	writeFixture(t, filepath.Join(root, "b.txt"))
+
+	scan, err := scanner.Scan(root, scanner.Options{})
+	if err != nil {
+		t.Fatalf("Scan: %v", err)
+	}
+
+	raw := []RawOperation{
+		{From: "a.txt", To: "b.txt", Reason: "chain"},
+		{From: "b.txt", To: "c.txt", Reason: "chain"},
+	}
+
+	plan := BuildPlan(scan, "s", "", raw, Options{AllowRename: true, CaseInsensitive: true})
+	for _, op := range plan.Operations {
+		if op.From == "a.txt" && op.Status != StatusConflict {
+			t.Errorf("expected chain move a.txt->b.txt to be StatusConflict, got %+v", op)
+		}
+	}
+}
+
+func TestInlineEditFolderRenameAndRefinementLocks(t *testing.T) {
+	root := t.TempDir()
+	writeFixture(t, filepath.Join(root, "a.pdf"))
+	writeFixture(t, filepath.Join(root, "b.pdf"))
+
+	scan, err := scanner.Scan(root, scanner.Options{})
+	if err != nil {
+		t.Fatalf("Scan: %v", err)
+	}
+	opts := Options{AllowRename: false, CaseInsensitive: true}
+
+	plan := BuildPlan(scan, "v1", "", []RawOperation{
+		{From: "a.pdf", To: "receipts/a.pdf", Reason: "r1"},
+		{From: "b.pdf", To: "receipts/b.pdf", Reason: "r2"},
+	}, opts)
+
+	// Inline edit destination directory of a.pdf
+	if err := EditDestination(plan, scan, plan.Operations[0].ID, "taxes/2026", opts); err != nil {
+		t.Fatalf("EditDestination: %v", err)
+	}
+	if plan.Operations[0].To != "taxes/2026/a.pdf" || !plan.Operations[0].UserEdited {
+		t.Fatalf("unexpected edited op: %+v", plan.Operations[0])
+	}
+
+	// Reject traversal in inline edit
+	if err := EditDestination(plan, scan, plan.Operations[0].ID, "../evil", opts); err == nil {
+		t.Fatal("expected error for traversal edit")
+	}
+
+	// Reject macOS bundle in inline edit
+	if err := EditDestination(plan, scan, plan.Operations[0].ID, "Fake.app/inside", opts); err == nil {
+		t.Fatal("expected error for macOS bundle edit")
+	}
+
+	// Toggle b.pdf off
+	ToggleOperation(plan, scan, plan.Operations[1].ID, opts)
+	if plan.Operations[1].Selected || !plan.Operations[1].UserToggled {
+		t.Fatalf("expected b.pdf unselected + UserToggled")
+	}
+
+	// MergeRefinedPlan must preserve a.pdf's manual destination and b.pdf's manual toggle!
+	merged := MergeRefinedPlan(plan, "v2", "combine", []RawOperation{
+		{From: "a.pdf", To: "finance/a.pdf", Reason: "ai new"},
+		{From: "b.pdf", To: "finance/b.pdf", Reason: "ai new"},
+	}, scan, opts)
+
+	if merged.Operations[0].To != "taxes/2026/a.pdf" {
+		t.Errorf("expected locked destination taxes/2026/a.pdf, got %s", merged.Operations[0].To)
+	}
+	if merged.Operations[1].To != "finance/b.pdf" || merged.Operations[1].Selected {
+		t.Errorf("expected b.pdf updated dest with preserved unselected toggle, got %+v", merged.Operations[1])
+	}
+
+	// Batch folder rename
+	if err := RenameFolderGroup(merged, scan, "finance", "archive/finance", opts); err != nil {
+		t.Fatalf("RenameFolderGroup: %v", err)
+	}
+	if merged.Operations[1].To != "archive/finance/b.pdf" {
+		t.Errorf("expected archive/finance/b.pdf, got %s", merged.Operations[1].To)
+	}
+}
