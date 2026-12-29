@@ -374,3 +374,84 @@ func TestSwitchBetweenThreeStrategyOptionsWithLeftRight(t *testing.T) {
 		t.Errorf("expected Option 1 manual toggle state preserved across tab switches")
 	}
 }
+
+func TestPlanningElapsedTimerAndEscCancellation(t *testing.T) {
+	root := t.TempDir()
+	_ = os.WriteFile(filepath.Join(root, "a.pdf"), []byte("pdf"), 0o644)
+
+	m := NewModel(Options{
+		TargetPath:    root,
+		ScanOpts:      scanner.Options{},
+		PlanOpts:      planner.DefaultOptions(),
+		Provider:      &fakeProvider{resp: &llm.PlanResponse{Summary: "ok"}},
+		EndpointLabel: "openai/gpt-6-luna",
+		Store:         history.NewStore(t.TempDir()),
+	})
+	next, _ := m.Update(m.scanCmd()())
+	m = next.(Model)
+
+	// Start planning -> must show cancel hint and elapsed seconds after tick
+	next, _ = m.Update(keyMsg("enter"))
+	m = next.(Model)
+	if m.State() != StatePlanning || m.planCancel == nil {
+		t.Fatalf("expected StatePlanning with cancel func, got state=%v", m.State())
+	}
+	staleReqID := m.planReqID
+
+	next, _ = m.Update(planElapsedTickMsg{reqID: staleReqID})
+	m = next.(Model)
+	if !strings.Contains(m.View(), "(1s)") || !strings.Contains(m.View(), "[esc] cancel") {
+		t.Fatalf("expected elapsed seconds and cancel hint:\n%s", m.View())
+	}
+
+	// Press Esc -> cancels planning and returns to StatePreflight
+	next, _ = m.Update(keyMsg("esc"))
+	m = next.(Model)
+	if m.State() != StatePreflight {
+		t.Fatalf("expected Esc during planning to return to StatePreflight, got %v", m.State())
+	}
+
+	// A stale planDoneMsg from the cancelled request must be ignored
+	next, _ = m.Update(planDoneMsg{reqID: staleReqID, resp: &llm.PlanResponse{Summary: "stale"}})
+	m = next.(Model)
+	if m.State() != StatePreflight {
+		t.Fatalf("expected stale planDoneMsg to be ignored, got state=%v", m.State())
+	}
+}
+
+func TestReviewEscReturnsHomeAndClearsPromptState(t *testing.T) {
+	root := t.TempDir()
+	_ = os.WriteFile(filepath.Join(root, "a.pdf"), []byte("pdf"), 0o644)
+
+	m := NewModel(Options{
+		StartMode:     StartHome,
+		TargetPath:    root,
+		Prompt:        "old folder prompt",
+		ScanOpts:      scanner.Options{},
+		PlanOpts:      planner.DefaultOptions(),
+		Provider:      &fakeProvider{resp: &llm.PlanResponse{Summary: "ok", Operations: []planner.RawOperation{{From: "a.pdf", To: "docs/a.pdf"}}}},
+		EndpointLabel: "openai/gpt-6-luna",
+		Store:         history.NewStore(t.TempDir()),
+	})
+	m.launchedFromHome = true
+	m.state = StateScanning
+	next, _ := m.Update(m.scanCmd()())
+	m = next.(Model)
+	next, _ = m.Update(keyMsg("enter"))
+	m = next.(Model)
+	next, _ = m.Update(m.planCmd("old folder prompt", false)())
+	m = next.(Model)
+	if m.State() != StateReview {
+		t.Fatalf("expected StateReview, got %v", m.State())
+	}
+
+	// Esc from review when launched from home returns to StateHome and clears stale Prompt
+	next, _ = m.Update(keyMsg("esc"))
+	m = next.(Model)
+	if m.State() != StateHome {
+		t.Fatalf("expected StateHome on Esc, got %v", m.State())
+	}
+	if m.opts.Prompt != "" {
+		t.Fatalf("expected Prompt cleared on resetToHome, got %q", m.opts.Prompt)
+	}
+}

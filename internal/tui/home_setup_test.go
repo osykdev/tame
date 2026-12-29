@@ -267,6 +267,9 @@ func TestHomeFolderPickerAndHistoryUndo(t *testing.T) {
 	if m.State() != StateHistory {
 		t.Fatalf("expected StateHistory, got %v", m.State())
 	}
+	if !strings.Contains(m.View(), "receipt.pdf → finance/receipt.pdf") {
+		t.Fatalf("expected move preview in History view:\n%s", m.View())
+	}
 
 	next, _ = m.Update(keyMsg("u"))
 	m = next.(Model)
@@ -302,5 +305,19 @@ func TestHomeFolderPickerAndHistoryUndo(t *testing.T) {
 	m = next.(Model)
 	if m.State() != StateScanning || m.opts.TargetPath != root {
 		t.Fatalf("expected StateScanning for %s, got state=%v target=%s", root, m.State(), m.opts.TargetPath)
+	}
+
+	// 3. Verify folder browser excludes macOS bundles (.app, .xcodeproj) and symlinks
+	browseRoot := t.TempDir()
+	_ = os.MkdirAll(filepath.Join(browseRoot, "NormalDir"), 0o755)
+	_ = os.MkdirAll(filepath.Join(browseRoot, "Demo.app"), 0o755)
+	_ = os.MkdirAll(filepath.Join(browseRoot, "Proj.xcodeproj"), 0o755)
+	_ = os.Symlink(filepath.Join(browseRoot, "NormalDir"), filepath.Join(browseRoot, "LinkDir"))
+
+	m.loadBrowseDir(browseRoot)
+	for _, item := range m.picker.browseItems {
+		if strings.Contains(item.label, "Demo.app") || strings.Contains(item.label, "Proj.xcodeproj") || strings.Contains(item.label, "LinkDir") {
+			t.Errorf("folder browser should exclude bundle/symlink, found %q", item.label)
+		}
 	}
 }

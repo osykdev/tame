@@ -13,6 +13,7 @@ import (
 	"github.com/charmbracelet/lipgloss"
 	"github.com/osykdev/tame/internal/executor"
 	"github.com/osykdev/tame/internal/history"
+	"github.com/osykdev/tame/internal/scanner"
 )
 
 type homeMenuItem struct {
@@ -247,9 +248,14 @@ func (m *Model) loadBrowseDir(dir string) {
 
 	var dirs []string
 	for _, e := range entries {
-		if e.IsDir() && !strings.HasPrefix(e.Name(), ".") {
-			dirs = append(dirs, e.Name())
+		name := e.Name()
+		if e.Type()&os.ModeSymlink != 0 || !e.IsDir() {
+			continue
 		}
+		if strings.HasPrefix(name, ".") || scanner.IsProtectedName(name) || scanner.IsMacOSBundle(name) {
+			continue
+		}
+		dirs = append(dirs, name)
 	}
 	sort.Strings(dirs)
 	for _, d := range dirs {
@@ -597,6 +603,25 @@ func (m Model) viewHistory() string {
 
 	box := m.theme.activeBorder.Width(boxW).Render(strings.TrimRight(content.String(), "\n"))
 	b.WriteString(lipgloss.NewStyle().MarginLeft(2).Render(box) + "\n")
+
+	// Move detail preview for the highlighted transaction.
+	if len(m.histView.txs) > 0 && m.histView.cursor < len(m.histView.txs) {
+		sel := m.histView.txs[m.histView.cursor]
+		var detail strings.Builder
+		detail.WriteString(m.theme.paneTitleDim.Render(fmt.Sprintf("Moves in %s (%s)", sel.ID, displayNFC(sel.Root))) + "\n")
+		maxPreview := 6
+		limit := min(len(sel.Moves), maxPreview)
+		for i := 0; i < limit; i++ {
+			mv := sel.Moves[i]
+			line := fmt.Sprintf("  %s → %s", displayNFC(mv.From), displayNFC(mv.To))
+			detail.WriteString(m.theme.dimText.Render(truncateStr(line, boxW-6)) + "\n")
+		}
+		if len(sel.Moves) > maxPreview {
+			detail.WriteString(m.theme.dimText.Render(fmt.Sprintf("  … and %d more move(s)", len(sel.Moves)-maxPreview)))
+		}
+		detailBox := m.theme.dimBorder.Width(boxW).Render(strings.TrimRight(detail.String(), "\n"))
+		b.WriteString("\n" + lipgloss.NewStyle().MarginLeft(2).Render(detailBox) + "\n")
+	}
 
 	if m.histView.confirmModTx != nil {
 		warn := fmt.Sprintf("Warning: %d file(s) were modified after moving. Restore anyway?  [y/enter] yes   [n/esc] cancel", m.histView.confirmModCnt)
