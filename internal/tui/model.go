@@ -67,6 +67,7 @@ type Options struct {
 	ConfigPath    string
 	Config        *config.Config
 	NewProvider   func(cfg *config.Config) llm.Provider
+	ListModels    func(ctx context.Context, providerID, baseURL, apiKey string) ([]llm.ModelInfo, error)
 	TargetPath    string
 	ScanOpts      scanner.Options
 	PlanOpts      planner.Options
@@ -273,7 +274,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case spinner.TickMsg:
-		if m.state == StateScanning || m.state == StatePlanning || m.state == StateApplying {
+		if m.state == StateScanning || m.state == StatePlanning || m.state == StateApplying || (m.state == StateSetup && m.setup.loadingModels) {
 			var cmd tea.Cmd
 			m.spinner, cmd = m.spinner.Update(msg)
 			return m, cmd

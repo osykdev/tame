@@ -2,9 +2,7 @@ package tui
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
-	"net/http"
 	"strings"
 	"time"
 
@@ -12,6 +10,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 	"github.com/osykdev/tame/internal/config"
+	"github.com/osykdev/tame/internal/llm"
 )
 
 type setupStep int
@@ -35,89 +34,54 @@ type providerPreset struct {
 	Name        string
 	Description string
 	BaseURL     string
-	DefaultMod  string
 	NeedsKey    bool
 	IsCustom    bool
-	Models      []modelChoice
 }
 
 var providerPresets = []providerPreset{
 	{
 		ID:          "openai",
 		Name:        "OpenAI",
-		Description: "GPT-4o-mini / GPT-4.1 via OpenAI API key",
+		Description: "Fetch live GPT / reasoning models via OpenAI API",
 		BaseURL:     "https://api.openai.com/v1",
-		DefaultMod:  "gpt-4o-mini",
 		NeedsKey:    true,
-		Models: []modelChoice{
-			{ID: "gpt-4o-mini", Description: "Fast & affordable default"},
-			{ID: "gpt-4.1-mini", Description: "Sharper categorization, still fast & low-cost"},
-			{ID: "gpt-4.1-nano", Description: "Ultra-fast, lowest token cost"},
-			{ID: "gpt-4o", Description: "High accuracy for complex folders"},
-			{ID: "gpt-4.1", Description: "Flagship precision"},
-		},
 	},
 	{
 		ID:          "gemini",
 		Name:        "Gemini (Google AI)",
-		Description: "Gemini 2.5 Flash / Pro via OpenAI-compatible endpoint",
+		Description: "Fetch live Gemini models via OpenAI-compatible API",
 		BaseURL:     "https://generativelanguage.googleapis.com/v1beta/openai",
-		DefaultMod:  "gemini-2.5-flash",
 		NeedsKey:    true,
-		Models: []modelChoice{
-			{ID: "gemini-2.5-flash", Description: "Fast, strong multilingual accuracy (recommended)"},
-			{ID: "gemini-2.5-flash-lite", Description: "Ultra-fast & lowest cost"},
-			{ID: "gemini-2.5-pro", Description: "Deep reasoning for complex hierarchies"},
-			{ID: "gemini-2.0-flash", Description: "Previous-gen fast model"},
-		},
 	},
 	{
 		ID:          "ollama",
 		Name:        "Ollama (Local · Free)",
-		Description: "100% private local model on localhost:11434 (no API key)",
+		Description: "Fetch locally installed Ollama models on localhost:11434",
 		BaseURL:     "http://localhost:11434/v1",
-		DefaultMod:  "qwen2.5:7b",
 		NeedsKey:    false,
-		Models: []modelChoice{
-			{ID: "qwen2.5:7b", Description: "Strong multilingual & JSON accuracy (recommended)"},
-			{ID: "llama3.2", Description: "Lightweight & fast general local model"},
-			{ID: "gemma3:4b", Description: "Compact local model with low memory usage"},
-			{ID: "mistral", Description: "Solid general-purpose 7B model"},
-		},
 	},
 	{
 		ID:          "openrouter",
 		Name:        "OpenRouter",
-		Description: "Access OpenAI, Gemini, Claude, and open models with one key",
+		Description: "Fetch live OpenRouter catalog with one API key",
 		BaseURL:     "https://openrouter.ai/api/v1",
-		DefaultMod:  "openai/gpt-4o-mini",
 		NeedsKey:    true,
-		Models: []modelChoice{
-			{ID: "openai/gpt-4o-mini", Description: "Balanced speed & cost (recommended)"},
-			{ID: "google/gemini-2.5-flash", Description: "Fast multilingual organizer"},
-			{ID: "anthropic/claude-3.5-haiku", Description: "Crisp semantic grouping"},
-			{ID: "deepseek/deepseek-chat", Description: "Ultra low-cost reasoning"},
-			{ID: "meta-llama/llama-3.3-70b-instruct", Description: "Strong open-weights model"},
-		},
 	},
 	{
 		ID:          "custom",
 		Name:        "Custom OpenAI-Compatible",
-		Description: "LM Studio, vLLM, Azure/proxy, or any custom /v1 endpoint",
+		Description: "Fetch /models from LM Studio, vLLM, Azure, or custom proxy",
 		BaseURL:     "http://localhost:1234/v1",
-		DefaultMod:  "local-model",
 		NeedsKey:    false,
 		IsCustom:    true,
-		Models: []modelChoice{
-			{ID: "local-model", Description: "Default local OpenAI-compatible model"},
-		},
 	},
 }
 
 type discoveredModelsMsg struct {
 	providerID string
 	baseURL    string
-	models     []modelChoice
+	models     []llm.ModelInfo
+	err        error
 }
 
 type setupState struct {
@@ -127,9 +91,14 @@ type setupState struct {
 	baseURL        string
 	apiKey         string
 	modelName      string
-	modelChoices   []modelChoice
+	allModels      []modelChoice
+	filteredModels []modelChoice
 	modelCursor    int
+	modelOffset    int
+	filtering      bool
+	filterQuery    string
 	loadingModels  bool
+	fetchErr       string
 	errText        string
 	fromHome       bool
 	resumeTarget   string // Non-empty when user ran `tame <path>` before setup
@@ -158,27 +127,45 @@ func (m *Model) enterSetup(fromHome bool, resumeTarget string) {
 func (m *Model) enterModelSelection() tea.Cmd {
 	m.setup.step = setupStepModel
 	m.setup.errText = ""
+	m.setup.fetchErr = ""
+	m.setup.filtering = false
+	m.setup.filterQuery = ""
+	m.setup.allModels = nil
+	m.setup.filteredModels = nil
+	m.setup.modelCursor = 0
+	m.setup.modelOffset = 0
+	m.setup.loadingModels = true
 	m.input.EchoMode = textinput.EchoNormal
 	m.input.Blur()
 
-	m.setup.modelChoices = buildModelList(m.setup.selectedPreset, nil, m.currentConfiguredModelForBaseURL(m.setup.baseURL))
-	m.setup.modelCursor = 0
-	if curMod := m.currentConfiguredModelForBaseURL(m.setup.baseURL); curMod != "" {
-		for i, c := range m.setup.modelChoices {
-			if c.ID == curMod {
-				m.setup.modelCursor = i
-				break
-			}
+	return tea.Batch(
+		m.spinner.Tick,
+		m.fetchModelsCmd(m.setup.selectedPreset.ID, m.setup.baseURL, m.setup.apiKey),
+	)
+}
+
+func (m Model) fetchModelsCmd(providerID, baseURL, apiKey string) tea.Cmd {
+	fetcher := m.opts.ListModels
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		defer cancel()
+
+		var (
+			models []llm.ModelInfo
+			err    error
+		)
+		if fetcher != nil {
+			models, err = fetcher(ctx, providerID, baseURL, apiKey)
+		} else {
+			models, err = llm.ListModels(ctx, providerID, baseURL, apiKey, nil)
+		}
+		return discoveredModelsMsg{
+			providerID: providerID,
+			baseURL:    baseURL,
+			models:     models,
+			err:        err,
 		}
 	}
-
-	// For local endpoints (Ollama / custom local servers), asynchronously discover installed models.
-	if m.setup.selectedPreset.ID == "ollama" || m.setup.selectedPreset.IsCustom {
-		m.setup.loadingModels = true
-		return discoverModelsCmd(m.setup.selectedPreset.ID, m.setup.baseURL, m.setup.apiKey)
-	}
-	m.setup.loadingModels = false
-	return nil
 }
 
 func (m Model) currentConfiguredModelForBaseURL(baseURL string) string {
@@ -191,107 +178,42 @@ func (m Model) currentConfiguredModelForBaseURL(baseURL string) string {
 	return ""
 }
 
-func buildModelList(preset providerPreset, discovered []modelChoice, currentModel string) []modelChoice {
-	seen := make(map[string]bool)
-	var list []modelChoice
-
-	add := func(c modelChoice) {
-		if c.ID == "" || seen[c.ID] {
-			return
+func (m *Model) applyModelFilter() {
+	q := strings.ToLower(strings.TrimSpace(m.setup.filterQuery))
+	filtered := make([]modelChoice, 0, len(m.setup.allModels)+1)
+	for _, c := range m.setup.allModels {
+		if q == "" || strings.Contains(strings.ToLower(c.ID), q) || strings.Contains(strings.ToLower(c.Description), q) {
+			filtered = append(filtered, c)
 		}
-		seen[c.ID] = true
-		list = append(list, c)
 	}
-
-	for _, d := range discovered {
-		add(d)
-	}
-	for _, p := range preset.Models {
-		add(p)
-	}
-	if currentModel != "" && !seen[currentModel] {
-		add(modelChoice{ID: currentModel, Description: "Currently configured model"})
-	}
-	list = append(list, modelChoice{
+	// Always keep a manual escape hatch at the end of the list.
+	filtered = append(filtered, modelChoice{
 		ID:          "__custom__",
-		Description: "Type a custom model ID manually",
+		Description: "Enter a custom model ID manually",
 		IsCustom:    true,
 	})
-	return list
+	m.setup.filteredModels = filtered
+	if m.setup.modelCursor >= len(filtered) {
+		m.setup.modelCursor = max(0, len(filtered)-1)
+	}
+	m.setup.modelOffset = 0
+	m.adjustModelScroll()
 }
 
-func discoverModelsCmd(providerID, baseURL, apiKey string) tea.Cmd {
-	return func() tea.Msg {
-		ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
-		defer cancel()
+func (m Model) modelListVisibleRows() int {
+	vis := max(6, min(12, m.height-18))
+	return vis
+}
 
-		client := &http.Client{Timeout: 1500 * time.Millisecond}
-		var discovered []modelChoice
-
-		if providerID == "ollama" {
-			// Ollama native tags API gives installed local models cleanly.
-			tagsURL := strings.TrimSuffix(strings.TrimRight(baseURL, "/"), "/v1") + "/api/tags"
-			req, err := http.NewRequestWithContext(ctx, http.MethodGet, tagsURL, nil)
-			if err == nil {
-				if resp, err := client.Do(req); err == nil {
-					defer resp.Body.Close()
-					if resp.StatusCode == http.StatusOK {
-						var body struct {
-							Models []struct {
-								Name string `json:"name"`
-							} `json:"models"`
-						}
-						if json.NewDecoder(resp.Body).Decode(&body) == nil {
-							for _, item := range body.Models {
-								if item.Name != "" {
-									discovered = append(discovered, modelChoice{
-										ID:          item.Name,
-										Description: "Installed locally in Ollama",
-									})
-								}
-							}
-						}
-					}
-				}
-			}
-		}
-
-		// Fallback / custom OpenAI-compatible GET /models.
-		if len(discovered) == 0 {
-			modelsURL := strings.TrimRight(baseURL, "/") + "/models"
-			req, err := http.NewRequestWithContext(ctx, http.MethodGet, modelsURL, nil)
-			if err == nil {
-				if apiKey != "" {
-					req.Header.Set("Authorization", "Bearer "+apiKey)
-				}
-				if resp, err := client.Do(req); err == nil {
-					defer resp.Body.Close()
-					if resp.StatusCode == http.StatusOK {
-						var body struct {
-							Data []struct {
-								ID string `json:"id"`
-							} `json:"data"`
-						}
-						if json.NewDecoder(resp.Body).Decode(&body) == nil {
-							for _, item := range body.Data {
-								if item.ID != "" {
-									discovered = append(discovered, modelChoice{
-										ID:          item.ID,
-										Description: "Available on endpoint",
-									})
-								}
-							}
-						}
-					}
-				}
-			}
-		}
-
-		return discoveredModelsMsg{
-			providerID: providerID,
-			baseURL:    baseURL,
-			models:     discovered,
-		}
+func (m *Model) adjustModelScroll() {
+	vis := m.modelListVisibleRows()
+	if m.setup.modelCursor < m.setup.modelOffset {
+		m.setup.modelOffset = m.setup.modelCursor
+	} else if m.setup.modelCursor >= m.setup.modelOffset+vis {
+		m.setup.modelOffset = m.setup.modelCursor - vis + 1
+	}
+	if m.setup.modelOffset < 0 {
+		m.setup.modelOffset = 0
 	}
 }
 
@@ -303,16 +225,32 @@ func (m Model) handleDiscoveredModels(msg discoveredModelsMsg) (tea.Model, tea.C
 		return m, nil
 	}
 	m.setup.loadingModels = false
-	if len(msg.models) > 0 {
-		curMod := m.currentConfiguredModelForBaseURL(m.setup.baseURL)
-		m.setup.modelChoices = buildModelList(m.setup.selectedPreset, msg.models, curMod)
-		m.setup.modelCursor = 0
-		if curMod != "" {
-			for i, c := range m.setup.modelChoices {
-				if c.ID == curMod {
-					m.setup.modelCursor = i
-					break
-				}
+
+	if msg.err != nil {
+		m.setup.fetchErr = msg.err.Error()
+		m.setup.allModels = nil
+		m.applyModelFilter()
+		return m, nil
+	}
+
+	m.setup.fetchErr = ""
+	choices := make([]modelChoice, 0, len(msg.models))
+	for _, info := range msg.models {
+		choices = append(choices, modelChoice{
+			ID:          info.ID,
+			Description: info.DisplayName,
+		})
+	}
+	m.setup.allModels = choices
+	m.applyModelFilter()
+
+	// Pre-select currently configured model if present in the live list.
+	if curMod := m.currentConfiguredModelForBaseURL(m.setup.baseURL); curMod != "" {
+		for i, c := range m.setup.filteredModels {
+			if !c.IsCustom && c.ID == curMod {
+				m.setup.modelCursor = i
+				m.adjustModelScroll()
+				break
 			}
 		}
 	}
@@ -345,7 +283,6 @@ func (m Model) handleSetupKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			p := providerPresets[m.setup.cursor]
 			m.setup.selectedPreset = p
 			m.setup.baseURL = p.BaseURL
-			m.setup.modelName = p.DefaultMod
 			m.setup.errText = ""
 
 			if p.IsCustom {
@@ -361,7 +298,7 @@ func (m Model) handleSetupKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				return m, textinput.Blink
 			}
 
-			// Resolve existing registered API key for this provider.
+			// Resolve already-registered API key for this provider.
 			existingKey := ""
 			if m.cfg != nil {
 				existingKey = m.cfg.ResolveProviderKey(p.ID, p.BaseURL)
@@ -421,7 +358,6 @@ func (m Model) handleSetupKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.input.EchoMode = textinput.EchoNormal
 			m.setup.errText = ""
 			if m.setup.apiKey != "" {
-				// Returning from explicit [k] key edit goes back to model list.
 				cmd := m.enterModelSelection()
 				return m, cmd
 			}
@@ -456,8 +392,47 @@ func (m Model) handleSetupKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 
 	case setupStepModel:
+		if m.setup.filtering {
+			switch key {
+			case "esc":
+				m.setup.filtering = false
+				m.setup.filterQuery = ""
+				m.input.Blur()
+				m.applyModelFilter()
+				return m, nil
+			case "enter":
+				m.setup.filtering = false
+				m.input.Blur()
+				return m, nil
+			case "up":
+				if m.setup.modelCursor > 0 {
+					m.setup.modelCursor--
+					m.adjustModelScroll()
+				}
+				return m, nil
+			case "down":
+				if m.setup.modelCursor < len(m.setup.filteredModels)-1 {
+					m.setup.modelCursor++
+					m.adjustModelScroll()
+				}
+				return m, nil
+			default:
+				var cmd tea.Cmd
+				m.input, cmd = m.input.Update(msg)
+				m.setup.filterQuery = m.input.Value()
+				m.setup.modelCursor = 0
+				m.applyModelFilter()
+				return m, cmd
+			}
+		}
+
 		switch key {
 		case "esc":
+			if m.setup.filterQuery != "" {
+				m.setup.filterQuery = ""
+				m.applyModelFilter()
+				return m, nil
+			}
 			m.setup.errText = ""
 			if m.setup.selectedPreset.IsCustom {
 				m.setup.step = setupStepBaseURL
@@ -471,15 +446,29 @@ func (m Model) handleSetupKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		case "up":
 			if m.setup.modelCursor > 0 {
 				m.setup.modelCursor--
+				m.adjustModelScroll()
 			}
 			return m, nil
 		case "down", "j":
-			if m.setup.modelCursor < len(m.setup.modelChoices)-1 {
+			if m.setup.modelCursor < len(m.setup.filteredModels)-1 {
 				m.setup.modelCursor++
+				m.adjustModelScroll()
 			}
 			return m, nil
+		case "/":
+			if !m.setup.loadingModels && len(m.setup.allModels) > 0 {
+				m.setup.filtering = true
+				m.input.EchoMode = textinput.EchoNormal
+				m.input.Placeholder = "type to filter models (e.g. flash, mini, qwen)"
+				m.input.SetValue(m.setup.filterQuery)
+				m.input.Focus()
+				return m, textinput.Blink
+			}
+			return m, nil
+		case "r":
+			cmd := m.enterModelSelection()
+			return m, cmd
 		case "k":
-			// Allow updating API key anytime when provider uses keys (or up navigation for local providers).
 			if m.setup.selectedPreset.NeedsKey || (m.setup.selectedPreset.IsCustom && !config.IsLocalURL(m.setup.baseURL)) {
 				m.setup.step = setupStepAPIKey
 				m.prepareAPIKeyInput()
@@ -487,19 +476,20 @@ func (m Model) handleSetupKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			}
 			if m.setup.modelCursor > 0 {
 				m.setup.modelCursor--
+				m.adjustModelScroll()
 			}
 			return m, nil
 		case "enter":
-			if len(m.setup.modelChoices) == 0 {
+			if m.setup.loadingModels || len(m.setup.filteredModels) == 0 {
 				return m, nil
 			}
-			chosen := m.setup.modelChoices[m.setup.modelCursor]
+			chosen := m.setup.filteredModels[m.setup.modelCursor]
 			if chosen.IsCustom {
 				m.setup.step = setupStepCustomModel
 				m.setup.errText = ""
 				m.input.EchoMode = textinput.EchoNormal
-				m.input.Placeholder = m.setup.selectedPreset.DefaultMod
-				m.input.SetValue(m.setup.modelName)
+				m.input.Placeholder = "e.g. gpt-4o-mini or gemini-2.5-flash"
+				m.input.SetValue(m.currentConfiguredModelForBaseURL(m.setup.baseURL))
 				m.input.Focus()
 				return m, textinput.Blink
 			}
@@ -610,11 +600,12 @@ func (m Model) viewSetup() string {
 	b.WriteString("\n")
 	subtitle := "First-time AI setup · File contents are never sent."
 	if m.setup.fromHome {
-		subtitle = "AI & Provider Settings · Switch provider, model, or key."
+		subtitle = "AI & Provider Settings · Live model discovery from API."
 	}
 	b.WriteString(renderLogoHeader(m.logoFrame, subtitle, "", "") + "\n\n")
 
-	boxW := min(80, max(54, m.width-4))
+	boxW := min(82, max(54, m.width-4))
+	innerW := boxW - 4
 	var content strings.Builder
 
 	switch m.setup.step {
@@ -649,36 +640,71 @@ func (m Model) viewSetup() string {
 		content.WriteString(m.theme.paneTitle.Render(fmt.Sprintf("%s · API Key", m.setup.selectedPreset.Name)) + "\n\n")
 		content.WriteString("API Key: " + m.input.View() + "\n\n")
 		content.WriteString(m.theme.dimText.Render("Stored locally at "+m.opts.ConfigPath+" (chmod 0600).") + "\n")
-		content.WriteString(m.theme.dimText.Render("Tip: You can also export OPENAI_API_KEY / GEMINI_API_KEY / TAME_API_KEY.") + "\n")
+		content.WriteString(m.theme.dimText.Render("Tip: Models will be fetched live from the API once you continue.") + "\n")
 
 	case setupStepModel:
-		header := fmt.Sprintf("Choose Model · %s", m.setup.selectedPreset.Name)
-		if m.setup.loadingModels {
-			header += " (checking local models…)"
-		}
-		content.WriteString(m.theme.paneTitle.Render(header) + "\n")
 		keySummary := "(none — local mode)"
 		if m.setup.apiKey != "" {
 			keySummary = config.MaskKey(m.setup.apiKey) + " (saved)"
 		}
-		content.WriteString(m.theme.dimText.Render("Endpoint: "+m.setup.baseURL+"  ·  Key: "+keySummary) + "\n\n")
+		header := fmt.Sprintf("Choose Model · %s", m.setup.selectedPreset.Name)
+		if !m.setup.loadingModels && len(m.setup.allModels) > 0 {
+			header = fmt.Sprintf("Choose Model · %s (%d live models)", m.setup.selectedPreset.Name, len(m.setup.allModels))
+		}
+		content.WriteString(m.theme.paneTitle.Render(header) + "\n")
+		content.WriteString(m.theme.dimText.Render(truncateStr("Endpoint: "+m.setup.baseURL+"  ·  Key: "+keySummary, innerW)) + "\n\n")
 
-		curMod := m.currentConfiguredModelForBaseURL(m.setup.baseURL)
-		for i, c := range m.setup.modelChoices {
-			prefix := "  "
-			label := c.ID
-			if c.IsCustom {
-				label = "Custom model name…"
+		if m.setup.loadingModels {
+			content.WriteString(fmt.Sprintf("  %s Fetching available models from %s...\n", m.spinner.View(), m.setup.selectedPreset.Name))
+		} else {
+			if m.setup.fetchErr != "" {
+				content.WriteString(m.theme.statusErr.Render("⚠ Could not fetch models: "+truncateStr(m.setup.fetchErr, innerW-26)) + "\n")
+				content.WriteString(m.theme.dimText.Render("Check your API key [k], retry [r], or enter a custom model ID below.") + "\n\n")
+			} else if len(m.setup.allModels) == 0 {
+				content.WriteString(m.theme.statusWarn.Render("No chat models returned by endpoint.") + "\n")
+				content.WriteString(m.theme.dimText.Render("Press [r] to refresh or enter a custom model ID below.") + "\n\n")
 			}
-			if i == m.setup.modelCursor {
-				prefix = "▸ "
-				label = m.theme.paneTitle.Render(label)
+
+			if m.setup.filtering {
+				content.WriteString(m.theme.paneTitle.Render("Filter: ") + m.input.View() + "\n\n")
+			} else if m.setup.filterQuery != "" {
+				content.WriteString(m.theme.dimText.Render(fmt.Sprintf("Filter: %q  (press / to edit, esc to clear)", m.setup.filterQuery)) + "\n\n")
 			}
-			curTag := ""
-			if !c.IsCustom && c.ID == curMod {
-				curTag = " " + m.theme.statusOK.Render("(current)")
+
+			curMod := m.currentConfiguredModelForBaseURL(m.setup.baseURL)
+			vis := m.modelListVisibleRows()
+			start := m.setup.modelOffset
+			end := min(len(m.setup.filteredModels), start+vis)
+
+			for i := start; i < end; i++ {
+				c := m.setup.filteredModels[i]
+				prefix := "  "
+				label := c.ID
+				if c.IsCustom {
+					label = "Custom model name…"
+				}
+				if i == m.setup.modelCursor {
+					prefix = "▸ "
+					label = m.theme.paneTitle.Render(label)
+				}
+				extra := ""
+				if !c.IsCustom && c.ID == curMod {
+					extra += " " + m.theme.statusOK.Render("(current)")
+				}
+				if c.Description != "" && !c.IsCustom {
+					rem := max(10, innerW-lipgloss.Width(c.ID)-16)
+					extra += "  " + m.theme.dimText.Render(truncateStr(c.Description, rem))
+				}
+				line := prefix + label + extra
+				if i == m.setup.modelCursor {
+					line = m.theme.cursorRow.Width(innerW).MaxWidth(innerW).Render(line)
+				}
+				content.WriteString(line + "\n")
 			}
-			content.WriteString(fmt.Sprintf("%s%s%s\n    %s\n", prefix, label, curTag, m.theme.dimText.Render(c.Description)))
+
+			if len(m.setup.filteredModels) > vis {
+				content.WriteString("\n" + m.theme.dimText.Render(fmt.Sprintf("Showing %d–%d of %d", start+1, end, len(m.setup.filteredModels))))
+			}
 		}
 
 	case setupStepCustomModel:
@@ -701,11 +727,15 @@ func (m Model) viewSetup() string {
 		}
 		b.WriteString("  " + m.theme.helpBar.Render("[↑/↓] select provider   [enter] continue   "+backHint) + "\n")
 	case setupStepModel:
-		help := "[↑/↓] select model   [enter] save   [esc] back"
-		if m.setup.selectedPreset.NeedsKey || (m.setup.selectedPreset.IsCustom && !config.IsLocalURL(m.setup.baseURL)) {
-			help = "[↑/↓] select model   [enter] save   [k] change API key   [esc] back"
+		if m.setup.filtering {
+			b.WriteString("  " + m.theme.helpBar.Render("[type] filter   [↑/↓] move   [enter] apply filter   [esc] clear") + "\n")
+		} else {
+			help := "[↑/↓] select   [/] search   [r] refresh   [enter] save   [esc] back"
+			if m.setup.selectedPreset.NeedsKey || (m.setup.selectedPreset.IsCustom && !config.IsLocalURL(m.setup.baseURL)) {
+				help = "[↑/↓] select   [/] search   [k] change key   [r] refresh   [enter] save   [esc] back"
+			}
+			b.WriteString("  " + m.theme.helpBar.Render(help) + "\n")
 		}
-		b.WriteString("  " + m.theme.helpBar.Render(help) + "\n")
 	default:
 		b.WriteString("  " + m.theme.helpBar.Render("[enter] continue   [esc] back   [ctrl+c] quit") + "\n")
 	}

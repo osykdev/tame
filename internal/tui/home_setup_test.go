@@ -1,6 +1,8 @@
 package tui
 
 import (
+	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -19,6 +21,11 @@ func TestFirstRunOpenAISetupSavesConfigAndOpensHomeMenu(t *testing.T) {
 	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
 
 	var builtCfg *config.Config
+	liveModels := []llm.ModelInfo{
+		{ID: "gpt-5-mini", DisplayName: "openai"},
+		{ID: "gpt-4.1-mini", DisplayName: "openai"},
+		{ID: "gpt-4o-mini", DisplayName: "openai"},
+	}
 	m := NewModel(Options{
 		StartMode:  StartHome,
 		NeedsSetup: true,
@@ -27,6 +34,12 @@ func TestFirstRunOpenAISetupSavesConfigAndOpensHomeMenu(t *testing.T) {
 		NewProvider: func(c *config.Config) llm.Provider {
 			builtCfg = c
 			return &fakeProvider{}
+		},
+		ListModels: func(_ context.Context, providerID, baseURL, apiKey string) ([]llm.ModelInfo, error) {
+			if apiKey == "bad-key" {
+				return nil, errors.New("HTTP 401: Incorrect API key provided")
+			}
+			return liveModels, nil
 		},
 		Store: history.NewStore(t.TempDir()),
 	})
@@ -55,20 +68,36 @@ func TestFirstRunOpenAISetupSavesConfigAndOpensHomeMenu(t *testing.T) {
 		t.Fatal("expected error for empty API key")
 	}
 
-	// Enter API key -> moves to selectable model list (no typing needed!)
+	// Enter API key -> enters live model fetch loading state
 	m = typeString(m, "sk-demo-12345678")
 	next, _ = m.Update(keyMsg("enter"))
 	m = next.(Model)
-	if m.setup.step != setupStepModel {
-		t.Fatalf("expected setupStepModel, got %v", m.setup.step)
-	}
-	if len(m.setup.modelChoices) < 3 || m.setup.modelChoices[0].ID != "gpt-4o-mini" {
-		t.Fatalf("expected curated OpenAI model list, got %+v", m.setup.modelChoices)
+	if m.setup.step != setupStepModel || !m.setup.loadingModels {
+		t.Fatalf("expected setupStepModel loading live models, got step=%v loading=%v", m.setup.step, m.setup.loadingModels)
 	}
 
-	// Pick second model (gpt-4.1-mini) from list with arrow key + Enter
-	next, _ = m.Update(keyMsg("down"))
+	// Deliver live API models response
+	fetchMsg := m.fetchModelsCmd(m.setup.selectedPreset.ID, m.setup.baseURL, m.setup.apiKey)()
+	next, _ = m.Update(fetchMsg)
 	m = next.(Model)
+	if m.setup.loadingModels || len(m.setup.allModels) != 3 {
+		t.Fatalf("expected 3 live API models, got loading=%v all=%+v", m.setup.loadingModels, m.setup.allModels)
+	}
+	if !strings.Contains(m.View(), "3 live models") || !strings.Contains(m.View(), "gpt-5-mini") {
+		t.Fatalf("expected live model count & gpt-5-mini in view:\n%s", m.View())
+	}
+
+	// Filter with '/' for "4.1" -> narrows to gpt-4.1-mini + Custom
+	next, _ = m.Update(keyMsg("/"))
+	m = next.(Model)
+	m = typeString(m, "4.1")
+	next, _ = m.Update(keyMsg("enter")) // apply filter
+	m = next.(Model)
+	if m.setup.filteredModels[0].ID != "gpt-4.1-mini" {
+		t.Fatalf("expected filtered first model gpt-4.1-mini, got %+v", m.setup.filteredModels)
+	}
+
+	// Confirm gpt-4.1-mini -> saves config.yaml and opens StateHome!
 	next, _ = m.Update(keyMsg("enter"))
 	m = next.(Model)
 	if m.State() != StateHome {
@@ -87,7 +116,7 @@ func TestFirstRunOpenAISetupSavesConfigAndOpensHomeMenu(t *testing.T) {
 		t.Errorf("expected config file perms 0600, got %o", fi.Mode().Perm())
 	}
 
-	// Re-open Settings (key 's') -> OpenAI shows [key saved] and SKIPS API key input straight to model list!
+	// Re-open Settings (key 's') -> OpenAI shows [key saved] and SKIPS API key input straight to live model list!
 	next, _ = m.Update(keyMsg("s"))
 	m = next.(Model)
 	if m.State() != StateSetup || !strings.Contains(m.View(), "[key saved]") {
@@ -98,7 +127,11 @@ func TestFirstRunOpenAISetupSavesConfigAndOpensHomeMenu(t *testing.T) {
 	if m.setup.step != setupStepModel {
 		t.Fatalf("expected saved key to skip setupStepAPIKey straight to setupStepModel, got %v", m.setup.step)
 	}
-	if !strings.Contains(m.View(), "(current)") || m.setup.modelChoices[m.setup.modelCursor].ID != "gpt-4.1-mini" {
+	// Deliver live models again -> current model gpt-4.1-mini must be pre-selected!
+	fetchMsg = m.fetchModelsCmd(m.setup.selectedPreset.ID, m.setup.baseURL, m.setup.apiKey)()
+	next, _ = m.Update(fetchMsg)
+	m = next.(Model)
+	if !strings.Contains(m.View(), "(current)") || m.setup.filteredModels[m.setup.modelCursor].ID != "gpt-4.1-mini" {
 		t.Fatalf("expected current model gpt-4.1-mini pre-selected:\n%s", m.View())
 	}
 
@@ -168,23 +201,20 @@ func TestFirstRunOllamaSetupSkipsAPIKeyAndResumesExplicitTarget(t *testing.T) {
 	next, _ = m.Update(keyMsg("enter"))
 	m = next.(Model)
 
-	// Ollama must skip API key step directly to selectable model list
-	if m.setup.step != setupStepModel {
-		t.Fatalf("expected Ollama to skip API key step straight to setupStepModel, got %v", m.setup.step)
-	}
-	if len(m.setup.modelChoices) == 0 || m.setup.modelChoices[0].ID != "qwen2.5:7b" {
-		t.Fatalf("expected qwen2.5:7b first in Ollama model list, got %+v", m.setup.modelChoices)
+	// Ollama must skip API key step directly to live model fetch
+	if m.setup.step != setupStepModel || !m.setup.loadingModels {
+		t.Fatalf("expected Ollama to skip API key step straight to live model fetch, got step=%v loading=%v", m.setup.step, m.setup.loadingModels)
 	}
 
 	// Simulate discovered local Ollama models arriving asynchronously
 	next, _ = m.Update(discoveredModelsMsg{
 		providerID: "ollama",
 		baseURL:    "http://localhost:11434/v1",
-		models:     []modelChoice{{ID: "qwen2.5:14b", Description: "Installed locally in Ollama"}},
+		models:     []llm.ModelInfo{{ID: "qwen2.5:14b", DisplayName: "Installed in Ollama"}},
 	})
 	m = next.(Model)
-	if m.setup.modelChoices[0].ID != "qwen2.5:14b" {
-		t.Fatalf("expected discovered local model prepended, got %+v", m.setup.modelChoices)
+	if m.setup.filteredModels[0].ID != "qwen2.5:14b" {
+		t.Fatalf("expected live Ollama model first, got %+v", m.setup.filteredModels)
 	}
 
 	// Confirm first model from list -> resumes scanning explicit target path!
