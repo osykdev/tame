@@ -4,6 +4,8 @@ import (
 	"fmt"
 
 	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
+	"golang.org/x/text/unicode/norm"
 )
 
 type theme struct {
@@ -82,16 +84,20 @@ func formatBytes(n int64) string {
 	}
 }
 
-func truncateStr(s string, max int) string {
-	if max <= 0 {
+func displayNFC(s string) string {
+	return norm.NFC.String(s)
+}
+
+func truncateStr(s string, maxCols int) string {
+	if maxCols <= 0 {
 		return ""
 	}
-	runes := []rune(s)
-	if len(runes) <= max {
-		return s
+	nfc := norm.NFC.String(s)
+	if lipgloss.Width(nfc) <= maxCols {
+		return nfc
 	}
-	if max <= 1 {
-		return string(runes[:max])
+	if maxCols == 1 {
+		return "…"
 	}
-	return string(runes[:max-1]) + "…"
+	return ansi.Truncate(nfc, maxCols, "…")
 }

@@ -14,6 +14,7 @@ import (
 
 	"github.com/osykdev/tame/internal/planner"
 	"github.com/osykdev/tame/internal/scanner"
+	"golang.org/x/text/unicode/norm"
 )
 
 // PlanRequest holds all metadata and instructions sent to the LLM provider.
@@ -237,10 +238,10 @@ func buildMessages(req PlanRequest) []chatMessage {
 Given file metadata (never file contents) and existing top-level directory names, propose a clean, intuitive folder organization plan.
 
 Strict rules:
-1. Only include files that exist verbatim in the input "files" list. Never invent or omit files arbitrarily.
-2. Never delete files. Only propose relative destination paths inside the root folder.
+1. Return an operation entry for EVERY SINGLE file in the input "files" list (len(operations) must equal len(files)). Never drop or omit files. If a file should remain where it is, set "to" equal to "from".
+2. Only include files that exist verbatim in the input "files" list. Never invent files and never delete files.
 3. Never use absolute paths, "..", ".git", ".DS_Store", or macOS bundle paths (.app, .pkg, etc.).
-4. Prefer concise, lowercase, descriptive folder names (e.g. "receipts/", "projects/acme/", "docs/") and reuse "existing_dirs" when they fit naturally.
+4. Only reuse an existing directory from "existing_dirs" if the file genuinely matches that folder's topic or meaning. NEVER force unrelated files into an existing folder just because it exists; create clean, descriptive new folders instead (e.g. matching the language/topic of the files).
 5. If "allow_rename" is false, keep every original filename exact (only change its parent folder).
 6. If "current_plan" and "refinement_instruction" are provided, refine the existing plan according to the user's instruction while preserving entries marked "user_edited": true.
 7. Return ONLY a JSON object with exact shape:
@@ -249,16 +250,21 @@ Strict rules:
 	files := make([]fileMetadataPayload, 0, len(req.Scan.Entries))
 	for _, e := range req.Scan.Entries {
 		files = append(files, fileMetadataPayload{
-			Path:      e.RelPath,
+			Path:      norm.NFC.String(e.RelPath),
 			Ext:       e.Ext,
 			SizeBytes: e.SizeBytes,
 			Modified:  e.ModTime.UTC().Format("2006-01-02"),
 		})
 	}
 
+	existingDirs := make([]string, 0, len(req.Scan.ExistingDirs))
+	for _, d := range req.Scan.ExistingDirs {
+		existingDirs = append(existingDirs, norm.NFC.String(d))
+	}
+
 	payload := userPromptPayload{
 		Files:        files,
-		ExistingDirs: req.Scan.ExistingDirs,
+		ExistingDirs: existingDirs,
 		AllowRename:  req.AllowRename,
 	}
 
@@ -266,8 +272,8 @@ Strict rules:
 		curr := make([]currentOpPayload, 0, len(req.CurrentPlan.Operations))
 		for _, op := range req.CurrentPlan.Operations {
 			curr = append(curr, currentOpPayload{
-				From:       op.From,
-				To:         op.To,
+				From:       norm.NFC.String(op.From),
+				To:         norm.NFC.String(op.To),
 				Selected:   op.Selected,
 				UserEdited: op.UserEdited,
 			})

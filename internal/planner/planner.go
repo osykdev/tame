@@ -144,13 +144,16 @@ func BuildPlan(scan *scanner.ScanResult, summary string, prompt string, raw []Ra
 		if err == nil && !opts.AllowRename {
 			origBase := path.Base(entry.RelPath)
 			if path.Base(cleanedTo) != origBase {
+				changedMeaningfully := NormalizeKey(path.Base(cleanedTo), false) != NormalizeKey(origBase, false)
 				dir := path.Dir(cleanedTo)
 				if dir == "." {
 					cleanedTo = origBase
 				} else {
 					cleanedTo = path.Join(dir, origBase)
 				}
-				note = "preserved original filename (--rename is off)"
+				if changedMeaningfully {
+					note = "preserved original filename (--rename is off)"
+				}
 			}
 		}
 
@@ -169,6 +172,28 @@ func BuildPlan(scan *scanner.ScanResult, summary string, prompt string, raw []Ra
 			Warning:  note,
 		}
 		plan.Operations = append(plan.Operations, op)
+	}
+
+	// Preserve any scanned files omitted by the LLM as explicit unchanged entries
+	// so Before/After stay 1:1 and users can still assign folders inline via `e`.
+	omitted := 0
+	for _, entry := range scan.Entries {
+		fromKey := NormalizeKey(entry.RelPath, opts.CaseInsensitive)
+		if seenFrom[fromKey] {
+			continue
+		}
+		omitted++
+		opIdx++
+		plan.Operations = append(plan.Operations, Operation{
+			ID:       fmt.Sprintf("op-%03d", opIdx),
+			From:     entry.RelPath,
+			To:       entry.RelPath,
+			Reason:   "left in place (press e to assign folder or r to re-plan)",
+			Selected: false,
+		})
+	}
+	if omitted > 0 && len(raw) > 0 {
+		plan.Warnings = append(plan.Warnings, fmt.Sprintf("AI left %d file(s) unassigned (shown under ./ — press e to assign or r to re-plan)", omitted))
 	}
 
 	// Ensure deterministic order by source path.
@@ -210,7 +235,7 @@ func Revalidate(plan *Plan, scan *scanner.ScanResult, opts Options) {
 		}
 		op.To = cleanedTo
 
-		if !opts.AllowRename && path.Base(op.To) != path.Base(op.From) {
+		if !opts.AllowRename && NormalizeKey(path.Base(op.To), false) != NormalizeKey(path.Base(op.From), false) {
 			op.Status = StatusInvalid
 			op.Warning = "renaming files requires --rename"
 			continue

@@ -13,6 +13,7 @@ import (
 	"github.com/osykdev/tame/internal/llm"
 	"github.com/osykdev/tame/internal/planner"
 	"github.com/osykdev/tame/internal/scanner"
+	"golang.org/x/text/unicode/norm"
 )
 
 type fakeProvider struct {
@@ -230,5 +231,57 @@ func TestTUISplitPaneEditRefineAndApplyFlow(t *testing.T) {
 	}
 	if !strings.Contains(m.View(), "tame undo "+m.Transaction().ID) {
 		t.Fatalf("expected undo command in Done screen:\n%s", m.View())
+	}
+}
+
+func TestLongKoreanNFDFilenamesKeepSplitPaneBordersAligned(t *testing.T) {
+	root := t.TempDir()
+	longNFD := norm.NFD.String("(부산동여자고등학교-11007 (첨부) 부산광역시교육청 교원인사과) (붙임1) 2026년도 2월말 정년퇴직자 포상안내.pdf")
+	_ = os.WriteFile(filepath.Join(root, longNFD), []byte("pdf"), 0o644)
+	_ = os.WriteFile(filepath.Join(root, "Coupang.pdf"), []byte("pdf"), 0o644)
+
+	prov := &fakeProvider{
+		resp: &llm.PlanResponse{
+			Summary: "Korean docs",
+			Operations: []planner.RawOperation{
+				{From: norm.NFC.String(longNFD), To: "공문서/" + norm.NFC.String(longNFD), Reason: "official doc"},
+			},
+		},
+	}
+
+	m := NewModel(Options{
+		TargetPath:    root,
+		ScanOpts:      scanner.Options{},
+		PlanOpts:      planner.DefaultOptions(),
+		Provider:      prov,
+		EndpointLabel: "openai/gpt-4o-mini",
+		Store:         history.NewStore(t.TempDir()),
+	})
+	next, _ := m.Update(tea.WindowSizeMsg{Width: 112, Height: 30})
+	m = next.(Model)
+	next, _ = m.Update(m.scanCmd()())
+	m = next.(Model)
+	next, _ = m.Update(keyMsg("enter"))
+	m = next.(Model)
+	next, _ = m.Update(m.planCmd("", false)())
+	m = next.(Model)
+
+	view := m.View()
+	// Warning for omitted file should be visible
+	if !strings.Contains(view, "⚠") {
+		t.Errorf("expected warning banner for omitted file in review view:\n%s", view)
+	}
+	// Every bordered line must keep exact uniform width despite wide Korean characters
+	var boxLines []string
+	for _, line := range strings.Split(view, "\n") {
+		if strings.Contains(line, "╭") || strings.Contains(line, "│") || strings.Contains(line, "╰") {
+			boxLines = append(boxLines, line)
+		}
+	}
+	wantW := lipgloss.Width(boxLines[0])
+	for i, bl := range boxLines {
+		if gotW := lipgloss.Width(bl); gotW != wantW {
+			t.Errorf("Korean NFD box line %d width mismatch: got %d, want %d\nline: %q", i, gotW, wantW, bl)
+		}
 	}
 }

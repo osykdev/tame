@@ -1050,6 +1050,8 @@ func (m Model) viewReview() string {
 			st = m.theme.statusErr
 		}
 		b.WriteString("  " + st.Render(truncateStr(m.statusMsg, max(30, m.width-4))) + "\n")
+	} else if len(m.plan.Warnings) > 0 {
+		b.WriteString("  " + m.theme.statusWarn.Render("⚠ "+truncateStr(m.plan.Warnings[0], max(30, m.width-6))) + "\n")
 	}
 
 	help := "[↑/↓] move  [space] toggle  [e] edit dest  [r] re-plan  [a] all  [tab] pane  [enter] apply  [q] quit"
@@ -1091,8 +1093,11 @@ func (m Model) renderBeforePane(innerW int, vis int) string {
 		leftPart := fmt.Sprintf("%s%s %s", prefix, marker, name)
 		pad := max(1, innerW-lipgloss.Width(leftPart)-lipgloss.Width(sizeStr))
 		line := leftPart + strings.Repeat(" ", pad) + m.theme.dimText.Render(sizeStr)
+		if lipgloss.Width(line) > innerW {
+			line = truncateStr(leftPart, max(4, innerW-lipgloss.Width(sizeStr)-1)) + " " + m.theme.dimText.Render(sizeStr)
+		}
 		if i == m.beforeCursor {
-			line = m.theme.cursorRow.Width(innerW).Render(line)
+			line = m.theme.cursorRow.Width(innerW).MaxWidth(innerW).Render(line)
 		}
 		lines = append(lines, line)
 	}
@@ -1134,7 +1139,7 @@ func (m Model) renderAfterPane(innerW int, vis int) string {
 			if m.collapsed[row.dir] {
 				caret = "▸"
 			}
-			label := row.dir + "/"
+			label := displayNFC(row.dir) + "/"
 			if row.dir == "." {
 				label = "./ (root)"
 			}
@@ -1155,17 +1160,17 @@ func (m Model) renderAfterPane(innerW int, vis int) string {
 				check = m.theme.stagedCheck.Render("[x]")
 			}
 
-			displayName := path.Base(op.To)
-			if m.opts.PlanOpts.AllowRename && path.Base(op.From) != path.Base(op.To) {
-				displayName = fmt.Sprintf("%s → %s", path.Base(op.From), path.Base(op.To))
+			displayName := displayNFC(path.Base(op.To))
+			if m.opts.PlanOpts.AllowRename && displayNFC(path.Base(op.From)) != displayName {
+				displayName = fmt.Sprintf("%s → %s", displayNFC(path.Base(op.From)), displayName)
 			}
 
 			var badgeRaw string
 			var badgeStyled string
 			switch {
 			case op.Status == planner.StatusConflict || op.Status == planner.StatusInvalid:
-				badgeRaw = " (" + op.Warning + ")"
-				badgeStyled = " " + m.theme.conflictBadge.Render("("+op.Warning+")")
+				badgeRaw = " (" + displayNFC(op.Warning) + ")"
+				badgeStyled = " " + m.theme.conflictBadge.Render("("+displayNFC(op.Warning)+")")
 			case op.Status == planner.StatusNoOp:
 				badgeRaw = " (unchanged)"
 				badgeStyled = " " + m.theme.noopText.Render("(unchanged)")
@@ -1177,13 +1182,18 @@ func (m Model) renderAfterPane(innerW int, vis int) string {
 				badgeStyled = " " + m.theme.editedBadge.Render("[edited]")
 			}
 
-			fixedW := lipgloss.Width(prefix) + 2 + 3 + 1 + lipgloss.Width(badgeRaw)
-			nameBudget := max(8, innerW-fixedW)
+			// prefix (2) + "  " (2) + check (3) + " " (1) = 8 columns
+			fixedW := lipgloss.Width(prefix) + 6 + lipgloss.Width(badgeRaw)
+			if fixedW >= innerW-4 {
+				badgeStyled = ""
+				fixedW = lipgloss.Width(prefix) + 6
+			}
+			nameBudget := max(4, innerW-fixedW)
 			line = fmt.Sprintf("%s  %s %s%s", prefix, check, truncateStr(displayName, nameBudget), badgeStyled)
 		}
 
 		if isCur {
-			line = m.theme.cursorRow.Width(innerW).Render(line)
+			line = m.theme.cursorRow.Width(innerW).MaxWidth(innerW).Render(line)
 		}
 		lines = append(lines, line)
 	}

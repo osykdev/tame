@@ -13,6 +13,7 @@ import (
 
 	"github.com/osykdev/tame/internal/planner"
 	"github.com/osykdev/tame/internal/scanner"
+	"golang.org/x/text/unicode/norm"
 )
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
@@ -152,5 +153,30 @@ func TestRefinementPromptIncludesCurrentPlan(t *testing.T) {
 	}
 	if !strings.Contains(seenBody, "current_plan") || !strings.Contains(seenBody, "refinement_instruction") || !strings.Contains(seenBody, "user_edited") {
 		t.Fatalf("expected refinement fields in request body, got: %s", seenBody)
+	}
+}
+
+func TestBuildMessagesNormalizesMacOSNFDToNFC(t *testing.T) {
+	nfdFile := norm.NFD.String("수강확인서.pdf")
+	nfdDir := norm.NFD.String("결혼식자료")
+
+	scan := &scanner.ScanResult{
+		Root: "/tmp/docs",
+		Entries: []scanner.FileEntry{
+			{RelPath: nfdFile, Name: nfdFile, Ext: ".pdf", SizeBytes: 100, ModTime: time.Now().UTC()},
+		},
+		ExistingDirs: []string{nfdDir},
+	}
+
+	msgs := buildMessages(PlanRequest{Scan: scan})
+	userContent := msgs[1].Content
+	if !strings.Contains(userContent, norm.NFC.String("수강확인서.pdf")) {
+		t.Errorf("expected NFC filename in prompt, got: %s", userContent)
+	}
+	if !strings.Contains(userContent, norm.NFC.String("결혼식자료")) {
+		t.Errorf("expected NFC existing_dirs in prompt, got: %s", userContent)
+	}
+	if strings.Contains(userContent, nfdFile) {
+		t.Errorf("prompt must not contain raw macOS NFD filename")
 	}
 }

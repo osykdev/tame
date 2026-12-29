@@ -3,6 +3,7 @@ package planner
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/osykdev/tame/internal/scanner"
@@ -191,5 +192,34 @@ func TestInlineEditFolderRenameAndRefinementLocks(t *testing.T) {
 	}
 	if merged.Operations[1].To != "archive/finance/b.pdf" {
 		t.Errorf("expected archive/finance/b.pdf, got %s", merged.Operations[1].To)
+	}
+}
+
+func TestBuildPlanPreservesOmittedFilesAndNFCMatchWithoutFalseWarning(t *testing.T) {
+	root := t.TempDir()
+	nfdFile := norm.NFD.String("수강확인서.pdf")
+	writeFixture(t, filepath.Join(root, nfdFile))
+	writeFixture(t, filepath.Join(root, "Coupang.pdf"))
+
+	scan, err := scanner.Scan(root, scanner.Options{})
+	if err != nil {
+		t.Fatalf("Scan: %v", err)
+	}
+
+	// LLM responds in NFC for only 1 of 2 files
+	plan := BuildPlan(scan, "s", "", []RawOperation{
+		{From: norm.NFC.String("수강확인서.pdf"), To: norm.NFC.String("교육/수강확인서.pdf"), Reason: "edu"},
+	}, Options{AllowRename: false, CaseInsensitive: true})
+
+	if len(plan.Operations) != 2 {
+		t.Fatalf("expected omitted file to remain in plan (2 ops), got %d: %+v", len(plan.Operations), plan.Operations)
+	}
+	if len(plan.Warnings) == 0 {
+		t.Fatal("expected warning noting AI left 1 file unassigned")
+	}
+	for _, op := range plan.Operations {
+		if strings.Contains(op.Warning, "preserved original filename") {
+			t.Errorf("unexpected false rename warning for NFD/NFC identical Korean filename: %+v", op)
+		}
 	}
 }
