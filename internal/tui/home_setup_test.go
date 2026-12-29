@@ -85,12 +85,27 @@ func TestFirstRunOpenAISetupSavesConfigAndOpensHomeMenu(t *testing.T) {
 		t.Errorf("expected config file perms 0600, got %o", fi.Mode().Perm())
 	}
 
-	// Verify Home Menu renders expected choices
+	// Verify Home Menu renders animated ASCII banner and Mole-style choices
 	homeView := m.View()
-	for _, want := range []string{"Organize current folder", "Choose a folder", "History & Undo", "AI & Settings"} {
+	for _, want := range []string{"github.com/osykdev/tame", "1. Organize current folder", "2. Choose a folder", "3. History & Undo", "4. AI & Settings"} {
 		if !strings.Contains(homeView, want) {
 			t.Errorf("expected %q in home view:\n%s", want, homeView)
 		}
+	}
+
+	// Verify logo shimmer tick advances animation frame cleanly
+	prevFrame := m.logoFrame
+	next, cmd := m.Update(logoTickMsg(time.Now()))
+	m = next.(Model)
+	if m.logoFrame != prevFrame+1 || cmd == nil {
+		t.Fatalf("expected logoFrame to increment and reschedule tick, got frame=%d cmd=%v", m.logoFrame, cmd)
+	}
+
+	// Verify numeric quick-select shortcut ("3" -> History & Undo)
+	next, _ = m.Update(keyMsg("3"))
+	m = next.(Model)
+	if m.State() != StateHistory {
+		t.Fatalf("expected key '3' to open StateHistory, got %v", m.State())
 	}
 }
 

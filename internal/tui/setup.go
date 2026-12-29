@@ -109,7 +109,7 @@ func (m Model) handleSetupKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		case "q", "esc":
 			if m.setup.fromHome {
 				m.state = StateHome
-				return m, nil
+				return m, logoTickCmd()
 			}
 			return m, tea.Quit
 		case "up", "k":
@@ -319,18 +319,17 @@ func (m Model) finishSetup() (tea.Model, tea.Cmd) {
 	m.homeNotice = fmt.Sprintf("✓ Connected %s (saved to config)", m.opts.EndpointLabel)
 	m.launchedFromHome = true
 	m.state = StateHome
-	return m, nil
+	return m, logoTickCmd()
 }
 
 func (m Model) viewSetup() string {
 	var b strings.Builder
 	b.WriteString("\n")
-	heading := "Welcome to tame · AI Setup"
+	subtitle := "First-time AI setup · File contents are never sent."
 	if m.setup.fromHome {
-		heading = "tame · AI & Provider Settings"
+		subtitle = "AI & Provider Settings · Update model or API key."
 	}
-	b.WriteString("  " + m.theme.title.Render(heading) + "\n")
-	b.WriteString("  " + m.theme.meta.Render("File contents are never sent — only filenames and metadata.") + "\n\n")
+	b.WriteString(renderLogoHeader(m.logoFrame, subtitle, "", "") + "\n\n")
 
 	boxW := min(78, max(52, m.width-4))
 	var content strings.Builder

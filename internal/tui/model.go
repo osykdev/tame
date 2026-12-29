@@ -127,6 +127,7 @@ type Model struct {
 	launchedFromHome bool
 	homeCursor       int
 	homeNotice       string
+	logoFrame        int
 	setup            setupState
 	picker           folderPickerState
 	histView         historyViewState
@@ -165,7 +166,7 @@ func NewModel(opts Options) Model {
 		height:        30,
 		spinner:       sp,
 		input:         ti,
-		focus:         paneAfter,
+		focus:         paneBefore,
 		mode:          modeNormal,
 		collapsed:     make(map[string]bool),
 		planningLabel: "Analyzing filenames and building plan...",
@@ -199,10 +200,14 @@ func Run(opts Options) (Model, error) {
 }
 
 func (m Model) Init() tea.Cmd {
-	if m.state == StateScanning {
+	switch m.state {
+	case StateScanning:
 		return tea.Batch(m.spinner.Tick, m.scanCmd())
+	case StateHome, StateSetup:
+		return logoTickCmd()
+	default:
+		return nil
 	}
-	return nil
 }
 
 func (m Model) scanCmd() tea.Cmd {
@@ -250,6 +255,13 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.height = msg.Height
 		if m.width > 16 {
 			m.input.Width = min(72, m.width-16)
+		}
+		return m, nil
+
+	case logoTickMsg:
+		if m.state == StateHome || m.state == StateSetup {
+			m.logoFrame++
+			return m, logoTickCmd()
 		}
 		return m, nil
 
@@ -309,7 +321,17 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.state = StateReview
 		m.mode = modeNormal
 		m.rebuildAfterRows()
-		m.syncBeforeFromAfter()
+		if !msg.isRefine {
+			m.focus = paneBefore
+			m.beforeCursor = 0
+			m.beforeOffset = 0
+			m.afterCursor = 0
+			m.afterOffset = 0
+			m.syncAfterFromBefore()
+		} else {
+			m.syncBeforeFromAfter()
+		}
+		m.adjustScroll()
 		return m, nil
 
 	case applyDoneMsg:
@@ -357,13 +379,13 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if key == "b" || (key == "esc" && m.launchedFromHome) {
 			if m.launchedFromHome {
 				m.resetToHome()
-				return m, nil
+				return m, logoTickCmd()
 			}
 		}
 		if key == "q" || key == "enter" || key == "esc" {
 			if m.launchedFromHome && key == "enter" {
 				m.resetToHome()
-				return m, nil
+				return m, logoTickCmd()
 			}
 			return m, tea.Quit
 		}
@@ -406,7 +428,7 @@ func (m Model) handlePreflightKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "esc":
 		if m.launchedFromHome {
 			m.resetToHome()
-			return m, nil
+			return m, logoTickCmd()
 		}
 		return m, tea.Quit
 	case "p":
@@ -441,7 +463,7 @@ func (m Model) handleReviewKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "esc":
 		if m.launchedFromHome {
 			m.resetToHome()
-			return m, nil
+			return m, logoTickCmd()
 		}
 		return m, tea.Quit
 
@@ -943,21 +965,26 @@ func (m Model) viewReview() string {
 	vis := m.paneVisibleLines()
 
 	if isWide {
-		totalW := max(96, m.width-4)
-		leftW := totalW*42/100 - 2
-		rightW := totalW - leftW - 5
+		// MarginLeft(2) + leftBox(leftW+2 borders) + gap(1) + rightBox(rightW+2 borders) == leftW + rightW + 7
+		avail := max(86, m.width-7)
+		leftW := avail * 44 / 100
+		rightW := avail - leftW
 
-		leftContent := m.renderBeforePane(leftW-4, vis)
-		rightContent := m.renderAfterPane(rightW-4, vis)
+		// Padding(0, 1) consumes 2 columns inside Width(w).
+		leftContent := m.renderBeforePane(leftW-2, vis)
+		rightContent := m.renderAfterPane(rightW-2, vis)
 
 		leftStyle, rightStyle := m.theme.dimBorder, m.theme.activeBorder
 		if m.focus == paneBefore {
 			leftStyle, rightStyle = m.theme.activeBorder, m.theme.dimBorder
 		}
 
-		leftBox := leftStyle.Width(leftW).Render(leftContent)
-		rightBox := rightStyle.Width(rightW).Render(rightContent)
-		b.WriteString("  " + lipgloss.JoinHorizontal(lipgloss.Top, leftBox, " ", rightBox) + "\n")
+		// Force identical inner height (1 title row + vis content rows) on both panes.
+		paneH := vis + 1
+		leftBox := leftStyle.Width(leftW).Height(paneH).Render(leftContent)
+		rightBox := rightStyle.Width(rightW).Height(paneH).Render(rightContent)
+		joined := lipgloss.JoinHorizontal(lipgloss.Top, leftBox, " ", rightBox)
+		b.WriteString(lipgloss.NewStyle().MarginLeft(2).Render(joined) + "\n")
 	} else {
 		tabBefore := m.theme.tabInactive.Render("Before")
 		tabAfter := m.theme.tabInactive.Render("After")
@@ -968,14 +995,15 @@ func (m Model) viewReview() string {
 		}
 		b.WriteString("  " + tabBefore + "  " + m.theme.dimText.Render("|") + "  " + tabAfter + "  " + m.theme.dimText.Render("(tab to switch)") + "\n")
 
-		paneW := max(44, m.width-4)
+		paneW := max(44, m.width-6)
 		var content string
 		if m.focus == paneBefore {
-			content = m.renderBeforePane(paneW-4, vis)
+			content = m.renderBeforePane(paneW-2, vis)
 		} else {
-			content = m.renderAfterPane(paneW-4, vis)
+			content = m.renderAfterPane(paneW-2, vis)
 		}
-		b.WriteString("  " + m.theme.activeBorder.Width(paneW).Render(content) + "\n")
+		box := m.theme.activeBorder.Width(paneW).Height(vis + 1).Render(content)
+		b.WriteString(lipgloss.NewStyle().MarginLeft(2).Render(box) + "\n")
 	}
 
 	// Reason line for currently focused item.
@@ -997,7 +1025,7 @@ func (m Model) viewReview() string {
 		} else if m.editLiveDest != "" {
 			eb.WriteString("\n" + m.theme.dimText.Render("→ "+m.editLiveDest))
 		}
-		b.WriteString("  " + m.theme.inputBox.Width(max(44, m.width-6)).Render(eb.String()) + "\n")
+		b.WriteString(lipgloss.NewStyle().MarginLeft(2).Render(m.theme.inputBox.Width(max(44, m.width-6)).Render(eb.String())) + "\n")
 
 	case modeEditFolder:
 		var eb strings.Builder
@@ -1005,15 +1033,15 @@ func (m Model) viewReview() string {
 		if m.editLiveErr != "" {
 			eb.WriteString("\n" + m.theme.statusErr.Render("error: "+m.editLiveErr))
 		}
-		b.WriteString("  " + m.theme.inputBox.Width(max(44, m.width-6)).Render(eb.String()) + "\n")
+		b.WriteString(lipgloss.NewStyle().MarginLeft(2).Render(m.theme.inputBox.Width(max(44, m.width-6)).Render(eb.String())) + "\n")
 
 	case modeReplanInput:
 		eb := m.theme.paneTitle.Render("Re-plan instruction") + ": " + m.input.View()
-		b.WriteString("  " + m.theme.inputBox.Width(max(44, m.width-6)).Render(eb) + "\n")
+		b.WriteString(lipgloss.NewStyle().MarginLeft(2).Render(m.theme.inputBox.Width(max(44, m.width-6)).Render(eb)) + "\n")
 
 	case modeReplanConfirm:
 		msg := fmt.Sprintf("Send refinement %q (~%d tokens; manual edits preserved)?  [enter] send   [esc] cancel", m.pendingRefineStr, m.refineEstTokens)
-		b.WriteString("  " + m.theme.inputBox.Width(max(44, m.width-6)).Render(m.theme.statusWarn.Render(msg)) + "\n")
+		b.WriteString(lipgloss.NewStyle().MarginLeft(2).Render(m.theme.inputBox.Width(max(44, m.width-6)).Render(m.theme.statusWarn.Render(msg))) + "\n")
 	}
 
 	if m.statusMsg != "" {
@@ -1033,19 +1061,18 @@ func (m Model) viewReview() string {
 }
 
 func (m Model) renderBeforePane(innerW int, vis int) string {
-	var b strings.Builder
+	lines := make([]string, 0, vis+1)
 	titleStyle := m.theme.paneTitleDim
 	if m.focus == paneBefore {
 		titleStyle = m.theme.paneTitle
 	}
-	b.WriteString(titleStyle.Render(fmt.Sprintf("Before (current · %d)", len(m.scan.Entries))) + "\n")
+	lines = append(lines, titleStyle.Render(truncateStr(fmt.Sprintf("Before (current · %d)", len(m.scan.Entries)), innerW)))
 
 	start := m.beforeOffset
 	end := min(len(m.scan.Entries), start+vis)
 	for i := start; i < end; i++ {
 		e := m.scan.Entries[i]
 		sizeStr := formatBytes(e.SizeBytes)
-		nameMax := max(10, innerW-len(sizeStr)-5)
 		prefix := "  "
 		if i == m.beforeCursor {
 			prefix = "▸ "
@@ -1059,31 +1086,36 @@ func (m Model) renderBeforePane(innerW int, vis int) string {
 			marker = "!"
 		}
 
+		nameMax := max(8, innerW-lipgloss.Width(prefix)-lipgloss.Width(marker)-1-lipgloss.Width(sizeStr)-2)
 		name := truncateStr(e.RelPath, nameMax)
-		pad := max(1, innerW-len([]rune(prefix))-len([]rune(marker))-1-len([]rune(name))-len(sizeStr))
-		line := fmt.Sprintf("%s%s %s%s%s", prefix, marker, name, strings.Repeat(" ", pad), m.theme.dimText.Render(sizeStr))
+		leftPart := fmt.Sprintf("%s%s %s", prefix, marker, name)
+		pad := max(1, innerW-lipgloss.Width(leftPart)-lipgloss.Width(sizeStr))
+		line := leftPart + strings.Repeat(" ", pad) + m.theme.dimText.Render(sizeStr)
 		if i == m.beforeCursor {
-			line = m.theme.cursorRow.Render(line)
+			line = m.theme.cursorRow.Width(innerW).Render(line)
 		}
-		b.WriteString(line + "\n")
+		lines = append(lines, line)
 	}
-	for i := end - start; i < vis; i++ {
-		b.WriteString("\n")
+	for len(lines) < vis+1 {
+		lines = append(lines, "")
 	}
-	return strings.TrimRight(b.String(), "\n")
+	return strings.Join(lines, "\n")
 }
 
 func (m Model) renderAfterPane(innerW int, vis int) string {
-	var b strings.Builder
+	lines := make([]string, 0, vis+1)
 	titleStyle := m.theme.paneTitleDim
 	if m.focus == paneAfter {
 		titleStyle = m.theme.paneTitle
 	}
-	b.WriteString(titleStyle.Render("After (proposed)") + "\n")
+	lines = append(lines, titleStyle.Render(truncateStr("After (proposed)", innerW)))
 
 	if len(m.afterRows) == 0 {
-		b.WriteString(m.theme.dimText.Render("  (no proposed changes)"))
-		return b.String()
+		lines = append(lines, m.theme.dimText.Render("  (no proposed changes)"))
+		for len(lines) < vis+1 {
+			lines = append(lines, "")
+		}
+		return strings.Join(lines, "\n")
 	}
 
 	start := m.afterOffset
@@ -1128,31 +1160,37 @@ func (m Model) renderAfterPane(innerW int, vis int) string {
 				displayName = fmt.Sprintf("%s → %s", path.Base(op.From), path.Base(op.To))
 			}
 
-			var badge string
+			var badgeRaw string
+			var badgeStyled string
 			switch {
 			case op.Status == planner.StatusConflict || op.Status == planner.StatusInvalid:
-				badge = " " + m.theme.conflictBadge.Render("("+op.Warning+")")
+				badgeRaw = " (" + op.Warning + ")"
+				badgeStyled = " " + m.theme.conflictBadge.Render("("+op.Warning+")")
 			case op.Status == planner.StatusNoOp:
-				badge = " " + m.theme.noopText.Render("(unchanged)")
+				badgeRaw = " (unchanged)"
+				badgeStyled = " " + m.theme.noopText.Render("(unchanged)")
 			case !op.Selected:
-				badge = " " + m.theme.dimText.Render("(skipped)")
+				badgeRaw = " (skipped)"
+				badgeStyled = " " + m.theme.dimText.Render("(skipped)")
 			case op.UserEdited:
-				badge = " " + m.theme.editedBadge.Render("[edited]")
+				badgeRaw = " [edited]"
+				badgeStyled = " " + m.theme.editedBadge.Render("[edited]")
 			}
 
-			nameBudget := max(12, innerW-18)
-			line = fmt.Sprintf("%s  %s %s%s", prefix, check, truncateStr(displayName, nameBudget), badge)
+			fixedW := lipgloss.Width(prefix) + 2 + 3 + 1 + lipgloss.Width(badgeRaw)
+			nameBudget := max(8, innerW-fixedW)
+			line = fmt.Sprintf("%s  %s %s%s", prefix, check, truncateStr(displayName, nameBudget), badgeStyled)
 		}
 
 		if isCur {
-			line = m.theme.cursorRow.Render(line)
+			line = m.theme.cursorRow.Width(innerW).Render(line)
 		}
-		b.WriteString(line + "\n")
+		lines = append(lines, line)
 	}
-	for i := end - start; i < vis; i++ {
-		b.WriteString("\n")
+	for len(lines) < vis+1 {
+		lines = append(lines, "")
 	}
-	return strings.TrimRight(b.String(), "\n")
+	return strings.Join(lines, "\n")
 }
 
 func (m Model) countFolderOps(dir string) int {

@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
 	"github.com/osykdev/tame/internal/history"
 	"github.com/osykdev/tame/internal/llm"
 	"github.com/osykdev/tame/internal/planner"
@@ -124,13 +125,36 @@ func TestTUISplitPaneEditRefineAndApplyFlow(t *testing.T) {
 		t.Fatalf("expected StateReview, got %v", m.State())
 	}
 
-	// Verify wide split-pane renders BOTH panes
+	// Verify initial focus is Before and wide split-pane renders BOTH panes with aligned borders
+	if m.focus != paneBefore {
+		t.Fatalf("expected initial focus in StateReview to be paneBefore, got %v", m.focus)
+	}
 	wideView := m.View()
 	if !strings.Contains(wideView, "Before (current") || !strings.Contains(wideView, "After (proposed)") {
 		t.Fatalf("expected split-pane Before & After headers, got:\n%s", wideView)
 	}
 
-	// Move cursor onto docs/spec.md (row 0=docs/, row 1=spec.md) and inline edit to "engineering"
+	// Verify split-pane box top/middle/bottom border lines all have identical visual width (no jagged edges or height drift)
+	var boxLines []string
+	for _, line := range strings.Split(wideView, "\n") {
+		if strings.Contains(line, "╭") || strings.Contains(line, "│") || strings.Contains(line, "╰") {
+			boxLines = append(boxLines, line)
+		}
+	}
+	if len(boxLines) < 4 {
+		t.Fatalf("expected bordered box lines, got %d", len(boxLines))
+	}
+	expectedW := lipgloss.Width(boxLines[0])
+	for i, bl := range boxLines {
+		if gotW := lipgloss.Width(bl); gotW != expectedW {
+			t.Errorf("box line %d width mismatch: got %d, want %d\nline: %q", i, gotW, expectedW, bl)
+		}
+	}
+	if strings.Count(boxLines[0], "╭") != 2 || strings.Count(boxLines[len(boxLines)-1], "╰") != 2 {
+		t.Errorf("expected both split-pane boxes to share top and bottom border rows:\ntop:    %q\nbottom: %q", boxLines[0], boxLines[len(boxLines)-1])
+	}
+
+	// Focused on Before: [0]=invoice.pdf, [1]=spec.md. Move down to spec.md and inline edit to "engineering"
 	next, _ = m.Update(keyMsg("down"))
 	m = next.(Model)
 	next, _ = m.Update(keyMsg("e"))

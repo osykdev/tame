@@ -97,26 +97,45 @@ func (m Model) handleHomeKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 	case "enter":
-		selected := items[m.homeCursor]
-		m.homeNotice = ""
-		switch selected.id {
-		case "current":
-			m.opts.TargetPath = "."
-			m.launchedFromHome = true
-			m.state = StateScanning
-			return m, tea.Batch(m.spinner.Tick, m.scanCmd())
-		case "pick":
-			m.enterFolderPicker()
-			return m, nil
-		case "history":
-			m.enterHistoryView()
-			return m, nil
-		case "settings":
-			m.enterSetup(true, "")
-			return m, nil
-		case "quit":
-			return m, tea.Quit
+		return m.activateHomeIndex(m.homeCursor)
+	case "1", "2", "3", "4", "5":
+		idx := int(msg.String()[0] - '1')
+		if idx >= 0 && idx < len(items) {
+			m.homeCursor = idx
+			return m.activateHomeIndex(idx)
 		}
+		return m, nil
+	case "s", "S":
+		m.enterSetup(true, "")
+		return m, logoTickCmd()
+	}
+	return m, nil
+}
+
+func (m Model) activateHomeIndex(idx int) (tea.Model, tea.Cmd) {
+	items := m.homeMenuItems()
+	if idx < 0 || idx >= len(items) {
+		return m, nil
+	}
+	selected := items[idx]
+	m.homeNotice = ""
+	switch selected.id {
+	case "current":
+		m.opts.TargetPath = "."
+		m.launchedFromHome = true
+		m.state = StateScanning
+		return m, tea.Batch(m.spinner.Tick, m.scanCmd())
+	case "pick":
+		m.enterFolderPicker()
+		return m, nil
+	case "history":
+		m.enterHistoryView()
+		return m, nil
+	case "settings":
+		m.enterSetup(true, "")
+		return m, logoTickCmd()
+	case "quit":
+		return m, tea.Quit
 	}
 	return m, nil
 }
@@ -124,33 +143,39 @@ func (m Model) handleHomeKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 func (m Model) viewHome() string {
 	var b strings.Builder
 	b.WriteString("\n")
-	b.WriteString("  " + m.theme.title.Render("tame") + "  " + m.theme.meta.Render("Git-style AI folder organizer") + "\n")
-	b.WriteString("  " + m.theme.dimText.Render("AI: ") + m.theme.statusOK.Render(m.opts.EndpointLabel) + "\n\n")
 
-	items := m.homeMenuItems()
-	boxW := min(78, max(52, m.width-4))
-	var content strings.Builder
-	for i, item := range items {
-		prefix := "  "
-		title := item.label
-		if i == m.homeCursor {
-			prefix = "▸ "
-			title = m.theme.paneTitle.Render(item.label)
-		}
-		content.WriteString(fmt.Sprintf("%s%s\n    %s\n", prefix, title, m.theme.dimText.Render(truncateStr(item.desc, boxW-8))))
-		if i < len(items)-1 {
-			content.WriteString("\n")
-		}
-	}
-
-	box := m.theme.activeBorder.Width(boxW).Render(strings.TrimRight(content.String(), "\n"))
-	b.WriteString(lipgloss.NewStyle().MarginLeft(2).Render(box) + "\n")
+	statusBadge := m.theme.dimText.Render("AI: ") + m.theme.statusOK.Render(m.opts.EndpointLabel)
+	b.WriteString(renderLogoHeader(
+		m.logoFrame,
+		"Tame chaotic folders with Git-style safety.",
+		"Metadata only · Interactive diff · Guaranteed undo",
+		statusBadge,
+	) + "\n\n")
 
 	if m.homeNotice != "" {
-		b.WriteString("\n  " + m.theme.statusOK.Render(m.homeNotice) + "\n")
+		b.WriteString("  " + m.theme.statusOK.Render(m.homeNotice) + "\n\n")
 	}
 
-	b.WriteString("\n  " + m.theme.helpBar.Render("[↑/↓] move   [enter] select   [q] quit") + "\n")
+	items := m.homeMenuItems()
+	labelColW := 28
+	descMaxW := max(26, m.width-labelColW-10)
+	selectedColor := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.AdaptiveColor{Light: "#0284C7", Dark: "#38BDF8"})
+	normalLabel := lipgloss.NewStyle().Foreground(lipgloss.AdaptiveColor{Light: "#111827", Dark: "#F3F4F6"})
+	normalDesc := lipgloss.NewStyle().Foreground(lipgloss.AdaptiveColor{Light: "#4B5563", Dark: "#D1D5DB"})
+
+	for i, item := range items {
+		numLabel := fmt.Sprintf("%d. %s", i+1, item.label)
+		pad := max(2, labelColW-lipgloss.Width(numLabel))
+		desc := truncateStr(item.desc, descMaxW)
+		if i == m.homeCursor {
+			prefix := selectedColor.Render("▸ ")
+			b.WriteString("  " + prefix + selectedColor.Render(numLabel) + strings.Repeat(" ", pad) + selectedColor.Render(desc) + "\n")
+		} else {
+			b.WriteString("    " + normalLabel.Render(numLabel) + strings.Repeat(" ", pad) + normalDesc.Render(desc) + "\n")
+		}
+	}
+
+	b.WriteString("\n  " + m.theme.helpBar.Render("↑↓  │  Enter  │  1-5 Select  │  S Settings  │  Q Quit") + "\n")
 	return b.String()
 }
 
@@ -339,7 +364,7 @@ func (m Model) handleFolderPickerKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch key {
 	case "esc", "q":
 		m.state = StateHome
-		return m, nil
+		return m, logoTickCmd()
 	case "up", "k":
 		if m.picker.cursor > 0 {
 			m.picker.cursor--
@@ -480,7 +505,7 @@ func (m Model) handleHistoryKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch key {
 	case "esc", "q":
 		m.state = StateHome
-		return m, nil
+		return m, logoTickCmd()
 	case "up", "k":
 		if m.histView.cursor > 0 {
 			m.histView.cursor--
