@@ -25,10 +25,18 @@ type PlanRequest struct {
 	CurrentPlan *planner.Plan // Non-nil when refining an existing plan (TUI `r`).
 }
 
-// PlanResponse is the parsed raw response returned by an LLM provider.
-type PlanResponse struct {
+// PlanOption represents one distinct organizational strategy returned by the LLM.
+type PlanOption struct {
+	Title      string                 `json:"title"`
 	Summary    string                 `json:"summary"`
 	Operations []planner.RawOperation `json:"operations"`
+}
+
+// PlanResponse is the parsed raw response returned by an LLM provider.
+type PlanResponse struct {
+	Options    []PlanOption           `json:"options,omitempty"`
+	Summary    string                 `json:"summary,omitempty"`
+	Operations []planner.RawOperation `json:"operations,omitempty"`
 	Model      string                 `json:"model,omitempty"`
 }
 
@@ -115,20 +123,33 @@ type userPromptPayload struct {
 func (c *OpenAICompatClient) EstimateTokens(req PlanRequest) int {
 	msgs := buildMessages(req)
 	raw, _ := json.Marshal(msgs)
-	// Roughly 4 bytes per token plus ~150 tokens for response schema & framing overhead.
-	return int(math.Ceil(float64(len(raw))/4.0)) + 150
+	// Roughly 4 bytes per token plus framing overhead (higher for initial 3-option schema).
+	overhead := 180
+	if req.CurrentPlan == nil {
+		overhead = 320
+	}
+	return int(math.Ceil(float64(len(raw))/4.0)) + overhead
 }
 
 // Plan calls the OpenAI-compatible chat completions API with structured JSON outputs
 // and automatic graceful fallback for local servers (e.g. Ollama).
 func (c *OpenAICompatClient) Plan(ctx context.Context, req PlanRequest) (*PlanResponse, error) {
 	if req.Scan == nil || len(req.Scan.Entries) == 0 {
-		return &PlanResponse{Summary: "No eligible files to organize.", Operations: []planner.RawOperation{}, Model: c.Model}, nil
+		return &PlanResponse{
+			Options: []PlanOption{{Title: "Default", Summary: "No eligible files to organize.", Operations: []planner.RawOperation{}}},
+			Summary: "No eligible files to organize.",
+			Model:   c.Model,
+		}, nil
 	}
 
 	msgs := buildMessages(req)
+	schema := multiOptionJSONSchema()
+	if req.CurrentPlan != nil {
+		schema = singlePlanJSONSchema()
+	}
+
 	modes := []map[string]any{
-		jsonSchemaResponseFormat(),
+		schema,
 		{"type": "json_object"},
 		nil,
 	}
@@ -137,7 +158,7 @@ func (c *OpenAICompatClient) Plan(ctx context.Context, req PlanRequest) (*PlanRe
 	for idx, rf := range modes {
 		body := chatCompletionRequest{
 			Model:          c.Model,
-			Temperature:    0.1,
+			Temperature:    0.2,
 			Messages:       msgs,
 			ResponseFormat: rf,
 		}
@@ -234,18 +255,40 @@ func (c *OpenAICompatClient) doRequest(ctx context.Context, payload chatCompleti
 }
 
 func buildMessages(req PlanRequest) []chatMessage {
-	systemPrompt := `You are tame, a safe local directory organizer.
-Given file metadata (never file contents) and existing top-level directory names, propose a clean, intuitive folder organization plan.
+	var systemPrompt string
+	if req.CurrentPlan != nil {
+		systemPrompt = `You are tame, a safe local directory organizer.
+Refine the provided "current_plan" according to "refinement_instruction".
 
 Strict rules:
-1. Return an operation entry for EVERY SINGLE file in the input "files" list (len(operations) must equal len(files)). Never drop or omit files. If a file should remain where it is, set "to" equal to "from".
-2. Only include files that exist verbatim in the input "files" list. Never invent files and never delete files.
+1. Return an operation entry for EVERY SINGLE file in the input "files" list (len(operations) must equal len(files)). Never drop files. If a file should remain at root, set "to" equal to "from".
+2. Only include files that exist verbatim in "files". Never invent or delete files.
 3. Never use absolute paths, "..", ".git", ".DS_Store", or macOS bundle paths (.app, .pkg, etc.).
-4. Only reuse an existing directory from "existing_dirs" if the file genuinely matches that folder's topic or meaning. NEVER force unrelated files into an existing folder just because it exists; create clean, descriptive new folders instead (e.g. matching the language/topic of the files).
-5. If "allow_rename" is false, keep every original filename exact (only change its parent folder).
-6. If "current_plan" and "refinement_instruction" are provided, refine the existing plan according to the user's instruction while preserving entries marked "user_edited": true.
-7. Return ONLY a JSON object with exact shape:
-{"summary":"short overall summary","operations":[{"from":"orig.pdf","to":"folder/orig.pdf","reason":"brief rationale"}]}`
+4. Preserve entries marked "user_edited": true unless impossible.
+5. Language rule: "summary" and "reason" MUST be concise English. Proposed folder names in "to" MUST match the primary language of the user's filenames (e.g. Korean folder names for Korean files, English for English files).
+6. If "allow_rename" is false, keep every original filename exact (only change its parent folder).
+7. Return ONLY a JSON object:
+{"summary":"short English summary","operations":[{"from":"orig.pdf","to":"folder/orig.pdf","reason":"brief English rationale"}]}`
+	} else {
+		systemPrompt = `You are tame, a safe local directory organizer.
+Given file metadata (never file contents) and existing top-level directory names, propose EXACTLY 3 genuinely distinct, non-overlapping organizational strategies tailored to the files in this folder.
+
+Strict rules:
+1. Propose 3 meaningfully different strategies in "options". The 3 options MUST NOT duplicate each other's folder structure. Adapt the 3 axes dynamically to the files — for example:
+   - Strategy 1: Semantic topic/category grouping (clean descriptive folders)
+   - Strategy 2: Numbered prefix structure (e.g. 01_..., 02_..., 03_...) for ordered scanning/workflow
+   - Strategy 3: A third distinct dimension suited to the files (e.g. by year/timeline, by document type/purpose, by action/archive priority, or by project/source)
+2. In EACH option, return an operation entry for EVERY SINGLE file in "files" (len(operations) must equal len(files)). Never drop or omit files. If a file stays in place, set "to" equal to "from".
+3. Only include files that exist verbatim in "files". Never invent or delete files.
+4. Never use absolute paths, "..", ".git", ".DS_Store", or macOS bundle paths (.app, .pkg, etc.).
+5. Only reuse an existing directory from "existing_dirs" if the file genuinely matches that folder's topic. NEVER force unrelated files into an existing folder just because it exists.
+6. Language rule (CRITICAL):
+   - Every option's "title" (1-3 words, e.g. "By Topic", "Numbered", "By Timeline"), "summary", and each operation's "reason" MUST ALWAYS be written in concise English.
+   - Proposed folder names inside "to" MUST match the primary language of the user's filenames (e.g. Korean folder names like "공문서/", "01_교육/" when files are predominantly Korean; English folder names when files are English).
+7. If "allow_rename" is false, keep every original filename exact (only change its parent folder).
+8. Return ONLY a JSON object with exact shape:
+{"options":[{"title":"By Topic","summary":"Grouped by subject matter","operations":[{"from":"orig.pdf","to":"folder/orig.pdf","reason":"brief English rationale"}]}]}`
+	}
 
 	files := make([]fileMetadataPayload, 0, len(req.Scan.Entries))
 	for _, e := range req.Scan.Entries {
@@ -292,7 +335,49 @@ Strict rules:
 	}
 }
 
-func jsonSchemaResponseFormat() map[string]any {
+func multiOptionJSONSchema() map[string]any {
+	return map[string]any{
+		"type": "json_schema",
+		"json_schema": map[string]any{
+			"name":   "tame_multi_plan",
+			"strict": true,
+			"schema": map[string]any{
+				"type":                 "object",
+				"additionalProperties": false,
+				"required":             []string{"options"},
+				"properties": map[string]any{
+					"options": map[string]any{
+						"type": "array",
+						"items": map[string]any{
+							"type":                 "object",
+							"additionalProperties": false,
+							"required":             []string{"title", "summary", "operations"},
+							"properties": map[string]any{
+								"title":   map[string]any{"type": "string"},
+								"summary": map[string]any{"type": "string"},
+								"operations": map[string]any{
+									"type": "array",
+									"items": map[string]any{
+										"type":                 "object",
+										"additionalProperties": false,
+										"required":             []string{"from", "to", "reason"},
+										"properties": map[string]any{
+											"from":   map[string]any{"type": "string"},
+											"to":     map[string]any{"type": "string"},
+											"reason": map[string]any{"type": "string"},
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+}
+
+func singlePlanJSONSchema() map[string]any {
 	return map[string]any{
 		"type": "json_schema",
 		"json_schema": map[string]any{
@@ -323,6 +408,30 @@ func jsonSchemaResponseFormat() map[string]any {
 	}
 }
 
+func normalizePlanResponse(parsed *PlanResponse) *PlanResponse {
+	if len(parsed.Options) == 0 && parsed.Operations != nil {
+		parsed.Options = []PlanOption{
+			{
+				Title:      "Suggested",
+				Summary:    strings.TrimSpace(parsed.Summary),
+				Operations: parsed.Operations,
+			},
+		}
+	}
+	for i := range parsed.Options {
+		parsed.Options[i].Title = strings.TrimSpace(parsed.Options[i].Title)
+		if parsed.Options[i].Title == "" {
+			parsed.Options[i].Title = fmt.Sprintf("Option %d", i+1)
+		}
+		parsed.Options[i].Summary = strings.TrimSpace(parsed.Options[i].Summary)
+	}
+	if len(parsed.Options) > 0 {
+		parsed.Summary = parsed.Options[0].Summary
+		parsed.Operations = parsed.Options[0].Operations
+	}
+	return parsed
+}
+
 func parsePlanJSON(content string) (*PlanResponse, error) {
 	cleaned := strings.TrimSpace(content)
 	if cleaned == "" {
@@ -341,18 +450,27 @@ func parsePlanJSON(content string) (*PlanResponse, error) {
 		}
 	}
 
-	var parsed PlanResponse
-	if err := json.Unmarshal([]byte(cleaned), &parsed); err == nil && parsed.Operations != nil {
-		return &parsed, nil
+	tryDecode := func(raw string) (*PlanResponse, bool) {
+		var parsed PlanResponse
+		if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
+			return nil, false
+		}
+		if len(parsed.Options) > 0 || parsed.Operations != nil {
+			return normalizePlanResponse(&parsed), true
+		}
+		return nil, false
+	}
+
+	if parsed, ok := tryDecode(cleaned); ok {
+		return parsed, nil
 	}
 
 	// Fallback: extract outermost JSON object if the model added prose around it.
 	start := strings.IndexByte(cleaned, '{')
 	end := strings.LastIndexByte(cleaned, '}')
 	if start >= 0 && end > start {
-		sub := cleaned[start : end+1]
-		if err := json.Unmarshal([]byte(sub), &parsed); err == nil && parsed.Operations != nil {
-			return &parsed, nil
+		if parsed, ok := tryDecode(cleaned[start : end+1]); ok {
+			return parsed, nil
 		}
 	}
 

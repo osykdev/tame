@@ -17,6 +17,7 @@ Rule-based organizers work great for *"put every `.png` into `Images/`"*, but br
 - **Single static binary (`CGO_ENABLED=0`)**: Instant startup, zero runtime dependencies, macOS & Linux ready.
 - **Metadata-only & cost-transparent**: Shows file count, active model, and estimated tokens before any API call.
 - **BYOK + Local-first**: One OpenAI-compatible HTTP client works with **Ollama**, **OpenAI**, **OpenRouter**, and **Gemini** (with automatic fallback from `json_schema` to `json_object` for local models).
+- **3 Distinct Organization Strategies**: Proposes 3 non-overlapping folder structures per run (e.g., *By Topic*, *Numbered*, *By Timeline*) adapted to your files — flip through them instantly with `←`/`→` while keeping `Before` synchronized.
 - **Split-pane Before | After TUI**: Side-by-side preview (with responsive tabbed fallback under 100 columns), `Space` per-file/per-folder staging toggles, **`e` inline destination editing** with live validation, and **`r` natural-language re-planning** that preserves your manual edits.
 - **Transactional JSON journal & `tame undo`**: Every move is flushed incrementally to `~/.local/state/tame/history/<tx-id>.json`. `tame undo` runs all-or-nothing pre-checks, restores files in reverse order, and removes newly created empty folders without ever overwriting existing files.
 - **Filesystem & macOS hardening**: Blocks path traversal (`..`), detects Unicode NFD/NFC and case-insensitive APFS collisions, never follows symlinks, and completely protects `.git`, `.DS_Store`, hidden files (by default), and macOS bundles (`.app`, `.pkg`, `.xcodeproj`, etc.).
@@ -96,14 +97,15 @@ tame history         # inspect past transactions
 
 | Key | Action |
 |---|---|
-| `↑/↓` or `j/k` | Move cursor (Before & After panes stay synchronized) |
+| `←/→` or `h/l` | Switch between the 3 proposed organization strategies (`1/3`, `2/3`, `3/3`) |
+| `↑/↓` or `j/k` | Move cursor (Before & After panes stay synchronized across all 3 strategies) |
 | `Space` | Stage/unstage a file or an entire destination folder |
-| `←/→` or `h/l` | Collapse / expand a destination folder |
+| `c` | Collapse / expand a destination folder |
 | `a` | Toggle all valid moves |
 | `e` | Edit destination folder inline (or batch-rename a folder group) with live validation |
-| `r` | Refine plan with a follow-up prompt (shows token estimate first; preserves manual edits & toggles) |
+| `r` | Refine the active strategy with a follow-up prompt (shows token estimate first; preserves manual edits & toggles) |
 | `Tab` | Switch pane focus (or switch Before/After view on narrow `< 100` col terminals) |
-| `Enter` | Apply staged moves atomically |
+| `Enter` | Apply staged moves from the active strategy atomically |
 | `q` / `Esc` | Quit without touching disk |
 
 ---
@@ -117,7 +119,8 @@ tame history         # inspect past transactions
 tame ~/Downloads --dry-run --json
 
 # Apply directly without TUI (aborts all-or-nothing on any conflict)
-tame ~/Downloads --yes
+tame ~/Downloads --yes              # applies option 1 by default
+tame ~/Downloads --yes --option 2   # applies option 2
 
 # Opt-in flags (off by default for maximum safety)
 tame ~/Downloads --recursive        # include subdirectories

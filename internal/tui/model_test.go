@@ -51,6 +51,10 @@ func keyMsg(k string) tea.KeyMsg {
 		return tea.KeyMsg{Type: tea.KeyDown}
 	case "up":
 		return tea.KeyMsg{Type: tea.KeyUp}
+	case "left":
+		return tea.KeyMsg{Type: tea.KeyLeft}
+	case "right":
+		return tea.KeyMsg{Type: tea.KeyRight}
 	case " ":
 		return tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{' '}}
 	default:
@@ -131,7 +135,7 @@ func TestTUISplitPaneEditRefineAndApplyFlow(t *testing.T) {
 		t.Fatalf("expected initial focus in StateReview to be paneBefore, got %v", m.focus)
 	}
 	wideView := m.View()
-	if !strings.Contains(wideView, "Before (current") || !strings.Contains(wideView, "After (proposed)") {
+	if !strings.Contains(wideView, "Before (current") || !strings.Contains(wideView, "After") {
 		t.Fatalf("expected split-pane Before & After headers, got:\n%s", wideView)
 	}
 
@@ -283,5 +287,90 @@ func TestLongKoreanNFDFilenamesKeepSplitPaneBordersAligned(t *testing.T) {
 		if gotW := lipgloss.Width(bl); gotW != wantW {
 			t.Errorf("Korean NFD box line %d width mismatch: got %d, want %d\nline: %q", i, gotW, wantW, bl)
 		}
+	}
+}
+
+func TestSwitchBetweenThreeStrategyOptionsWithLeftRight(t *testing.T) {
+	root := t.TempDir()
+	_ = os.WriteFile(filepath.Join(root, "수강확인서.pdf"), []byte("pdf"), 0o644)
+	_ = os.WriteFile(filepath.Join(root, "Coupang.pdf"), []byte("pdf"), 0o644)
+
+	prov := &fakeProvider{
+		resp: &llm.PlanResponse{
+			Options: []llm.PlanOption{
+				{
+					Title:   "By Topic",
+					Summary: "Grouped by subject",
+					Operations: []planner.RawOperation{
+						{From: "수강확인서.pdf", To: "교육/수강확인서.pdf", Reason: "education cert"},
+						{From: "Coupang.pdf", To: "영수증/Coupang.pdf", Reason: "shopping receipt"},
+					},
+				},
+				{
+					Title:   "Numbered",
+					Summary: "Numbered prefixes",
+					Operations: []planner.RawOperation{
+						{From: "수강확인서.pdf", To: "01_교육/수강확인서.pdf", Reason: "numbered edu"},
+						{From: "Coupang.pdf", To: "02_결제/Coupang.pdf", Reason: "numbered billing"},
+					},
+				},
+				{
+					Title:   "By Year",
+					Summary: "Grouped by year",
+					Operations: []planner.RawOperation{
+						{From: "수강확인서.pdf", To: "2026/수강확인서.pdf", Reason: "2026 doc"},
+						{From: "Coupang.pdf", To: "2026/Coupang.pdf", Reason: "2026 doc"},
+					},
+				},
+			},
+		},
+	}
+
+	m := NewModel(Options{
+		TargetPath:    root,
+		ScanOpts:      scanner.Options{},
+		PlanOpts:      planner.DefaultOptions(),
+		Provider:      prov,
+		EndpointLabel: "openai/gpt-4o-mini",
+		Store:         history.NewStore(t.TempDir()),
+	})
+	next, _ := m.Update(tea.WindowSizeMsg{Width: 124, Height: 32})
+	m = next.(Model)
+	next, _ = m.Update(m.scanCmd()())
+	m = next.(Model)
+	next, _ = m.Update(keyMsg("enter"))
+	m = next.(Model)
+	next, _ = m.Update(m.planCmd("", false)())
+	m = next.(Model)
+
+	if len(m.plans) != 3 || m.activePlanIdx != 0 {
+		t.Fatalf("expected 3 plans starting at index 0, got len=%d idx=%d", len(m.plans), m.activePlanIdx)
+	}
+	if !strings.Contains(m.View(), "[1/3 By Topic]") {
+		t.Fatalf("expected active tab [1/3 By Topic] in view:\n%s", m.View())
+	}
+
+	// Toggle first file off in Option 1, then switch right to Option 2
+	next, _ = m.Update(keyMsg(" "))
+	m = next.(Model)
+	next, _ = m.Update(keyMsg("right"))
+	m = next.(Model)
+	if m.activePlanIdx != 1 || !strings.Contains(m.View(), "[2/3 Numbered]") || !strings.Contains(m.View(), "01_교육/") {
+		t.Fatalf("expected Option 2 Numbered with Korean folders, got idx=%d:\n%s", m.activePlanIdx, m.View())
+	}
+
+	// Switch right to Option 3, then right again wraps to Option 1 with toggle preserved!
+	next, _ = m.Update(keyMsg("right"))
+	m = next.(Model)
+	if m.activePlanIdx != 2 || !strings.Contains(m.View(), "[3/3 By Year]") {
+		t.Fatalf("expected Option 3 By Year, got idx=%d", m.activePlanIdx)
+	}
+	next, _ = m.Update(keyMsg("right"))
+	m = next.(Model)
+	if m.activePlanIdx != 0 {
+		t.Fatalf("expected wrap back to Option 1, got %d", m.activePlanIdx)
+	}
+	if m.findOpByFrom("Coupang.pdf").Selected {
+		t.Errorf("expected Option 1 manual toggle state preserved across tab switches")
 	}
 }

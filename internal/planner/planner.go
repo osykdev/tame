@@ -60,11 +60,64 @@ type Operation struct {
 
 // Plan holds the full validated reorganization proposal for a directory.
 type Plan struct {
+	Title      string      `json:"title,omitempty"`
 	Root       string      `json:"root"`
 	Prompt     string      `json:"prompt,omitempty"`
 	Summary    string      `json:"summary,omitempty"`
 	Operations []Operation `json:"operations"`
 	Warnings   []string    `json:"warnings,omitempty"`
+}
+
+// PlanInput bundles a named strategy proposal for BuildPlans.
+type PlanInput struct {
+	Title      string
+	Summary    string
+	Operations []RawOperation
+}
+
+// BuildPlans validates multiple candidate strategies and drops structurally duplicate plans
+// while preserving order so every displayed option is distinct.
+func BuildPlans(scan *scanner.ScanResult, prompt string, inputs []PlanInput, opts Options) []*Plan {
+	seenSig := make(map[string]bool, len(inputs))
+	plans := make([]*Plan, 0, len(inputs))
+
+	for i, in := range inputs {
+		p := BuildPlan(scan, in.Summary, prompt, in.Operations, opts)
+		title := strings.TrimSpace(in.Title)
+		if title == "" {
+			title = fmt.Sprintf("Option %d", len(plans)+1)
+		}
+		p.Title = title
+
+		sig := planSignature(p, opts.CaseInsensitive)
+		if seenSig[sig] {
+			continue
+		}
+		seenSig[sig] = true
+		plans = append(plans, p)
+		if len(plans) == 3 {
+			break
+		}
+		_ = i
+	}
+
+	if len(plans) == 0 && scan != nil {
+		fallback := BuildPlan(scan, "No changes proposed.", prompt, nil, opts)
+		fallback.Title = "Default"
+		plans = append(plans, fallback)
+	}
+	return plans
+}
+
+func planSignature(p *Plan, caseInsensitive bool) string {
+	var b strings.Builder
+	for _, op := range p.Operations {
+		b.WriteString(NormalizeKey(op.From, caseInsensitive))
+		b.WriteString("->")
+		b.WriteString(NormalizeKey(op.To, caseInsensitive))
+		b.WriteByte('\n')
+	}
+	return b.String()
 }
 
 // TreeGroup groups operations by destination directory for tree display.
@@ -448,6 +501,7 @@ func ToggleAll(plan *Plan, scan *scanner.ScanResult, opts Options) {
 // preserving all UserEdited destinations and UserToggled selections.
 func MergeRefinedPlan(current *Plan, summary string, prompt string, refinedRaw []RawOperation, scan *scanner.ScanResult, opts Options) *Plan {
 	merged := BuildPlan(scan, summary, prompt, refinedRaw, opts)
+	merged.Title = current.Title
 
 	prevByKey := make(map[string]Operation, len(current.Operations))
 	for _, op := range current.Operations {

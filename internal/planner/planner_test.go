@@ -223,3 +223,23 @@ func TestBuildPlanPreservesOmittedFilesAndNFCMatchWithoutFalseWarning(t *testing
 		}
 	}
 }
+
+func TestBuildPlansDeduplicatesIdenticalStrategies(t *testing.T) {
+	root := t.TempDir()
+	writeFixture(t, filepath.Join(root, "a.pdf"))
+	writeFixture(t, filepath.Join(root, "b.pdf"))
+	scan, _ := scanner.Scan(root, scanner.Options{})
+
+	plans := BuildPlans(scan, "", []PlanInput{
+		{Title: "By Topic", Summary: "topic", Operations: []RawOperation{{From: "a.pdf", To: "docs/a.pdf"}, {From: "b.pdf", To: "docs/b.pdf"}}},
+		{Title: "Duplicate", Summary: "dup", Operations: []RawOperation{{From: "a.pdf", To: "docs/a.pdf"}, {From: "b.pdf", To: "docs/b.pdf"}}},
+		{Title: "Numbered", Summary: "num", Operations: []RawOperation{{From: "a.pdf", To: "01_docs/a.pdf"}, {From: "b.pdf", To: "02_misc/b.pdf"}}},
+	}, DefaultOptions())
+
+	if len(plans) != 2 {
+		t.Fatalf("expected duplicate option removed (2 plans), got %d", len(plans))
+	}
+	if plans[0].Title != "By Topic" || plans[1].Title != "Numbered" {
+		t.Errorf("unexpected titles: %s, %s", plans[0].Title, plans[1].Title)
+	}
+}

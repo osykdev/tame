@@ -16,12 +16,22 @@ import (
 )
 
 type stubProvider struct {
-	ops []planner.RawOperation
+	ops     []planner.RawOperation
+	options []llm.PlanOption
 }
 
 func (s *stubProvider) Plan(_ context.Context, _ llm.PlanRequest) (*llm.PlanResponse, error) {
+	if len(s.options) > 0 {
+		return &llm.PlanResponse{
+			Options:    s.options,
+			Summary:    s.options[0].Summary,
+			Operations: s.options[0].Operations,
+			Model:      "stub-model",
+		}, nil
+	}
 	return &llm.PlanResponse{
-		Summary:    "Organized into finance and docs",
+		Options: []llm.PlanOption{{Title: "By Topic", Summary: "Organized into finance and docs", Operations: s.ops}},
+		Summary: "Organized into finance and docs",
 		Operations: s.ops,
 		Model:      "stub-model",
 	}, nil
@@ -220,5 +230,29 @@ func TestBareTameLaunchesHomeAndFirstRunSetup(t *testing.T) {
 	}
 	if captured.StartMode != tui.StartScan || captured.TargetPath != "/tmp" {
 		t.Fatalf("expected StartScan for /tmp, got mode=%v target=%s", captured.StartMode, captured.TargetPath)
+	}
+}
+
+func TestHeadlessOptionFlagSelectsSecondStrategy(t *testing.T) {
+	root := t.TempDir()
+	_ = os.WriteFile(filepath.Join(root, "invoice.pdf"), []byte("pdf"), 0o644)
+
+	deps, _, _ := testDeps(t, nil)
+	deps.NewProvider = func(_ *config.Config) llm.Provider {
+		return &stubProvider{
+			options: []llm.PlanOption{
+				{Title: "By Topic", Summary: "topic", Operations: []planner.RawOperation{{From: "invoice.pdf", To: "finance/invoice.pdf", Reason: "r"}}},
+				{Title: "Numbered", Summary: "num", Operations: []planner.RawOperation{{From: "invoice.pdf", To: "01_finance/invoice.pdf", Reason: "r"}}},
+			},
+		}
+	}
+
+	cmd := NewRootCmd(deps)
+	cmd.SetArgs([]string{root, "--yes", "--option", "2"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("--yes --option 2 failed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "01_finance", "invoice.pdf")); err != nil {
+		t.Fatalf("expected Option 2 destination 01_finance/invoice.pdf: %v", err)
 	}
 }

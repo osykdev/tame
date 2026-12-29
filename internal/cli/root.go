@@ -78,6 +78,7 @@ func NewRootCmd(deps Deps) *cobra.Command {
 		dryRun        bool
 		yes           bool
 		jsonOut       bool
+		optionIdx     int
 		maxFiles      int
 		modelOverride string
 		urlOverride   string
@@ -135,7 +136,7 @@ Before/After changes interactively, applies moves atomically, and guarantees und
 					return err
 				}
 				provider := deps.NewProvider(cfg)
-				return runHeadless(cmd.Context(), deps, target, prompt, scanOpts, planOpts, cfg, provider, store, dryRun, jsonOut)
+				return runHeadless(cmd.Context(), deps, target, prompt, scanOpts, planOpts, cfg, provider, store, dryRun, jsonOut, optionIdx)
 			}
 
 			needsSetup := config.NeedsSetup(cfgPath, cfg)
@@ -181,6 +182,7 @@ Before/After changes interactively, applies moves atomically, and guarantees und
 	rootCmd.Flags().BoolVar(&dryRun, "dry-run", false, "Print the proposed plan without moving any files")
 	rootCmd.Flags().BoolVar(&yes, "yes", false, "Skip interactive confirmation and apply plan directly")
 	rootCmd.Flags().BoolVar(&jsonOut, "json", false, "Output machine-readable JSON")
+	rootCmd.Flags().IntVar(&optionIdx, "option", 1, "Strategy option number to apply in --yes mode (1-3)")
 	rootCmd.Flags().IntVar(&maxFiles, "max-files", 0, "Override maximum eligible files cap (default: 500)")
 	rootCmd.Flags().StringVar(&modelOverride, "model", "", "Override LLM model for this run")
 	rootCmd.Flags().StringVar(&urlOverride, "base-url", "", "Override OpenAI-compatible API base URL for this run")
@@ -207,6 +209,7 @@ func runHeadless(
 	store *history.Store,
 	dryRun bool,
 	jsonOut bool,
+	optionIdx int,
 ) error {
 	scan, err := scanner.Scan(target, scanOpts)
 	if err != nil {
@@ -219,6 +222,7 @@ func runHeadless(
 				"root":             scan.Root,
 				"summary":          "No eligible files found to organize.",
 				"estimated_tokens": 0,
+				"options":          []any{},
 				"operations":       []any{},
 			})
 		}
@@ -241,22 +245,52 @@ func runHeadless(
 		return err
 	}
 
-	plan := planner.BuildPlan(scan, resp.Summary, prompt, resp.Operations, planOpts)
+	inputs := make([]planner.PlanInput, 0, len(resp.Options))
+	if len(resp.Options) > 0 {
+		for _, opt := range resp.Options {
+			inputs = append(inputs, planner.PlanInput{
+				Title:      opt.Title,
+				Summary:    opt.Summary,
+				Operations: opt.Operations,
+			})
+		}
+	} else {
+		inputs = append(inputs, planner.PlanInput{
+			Title:      "Suggested",
+			Summary:    resp.Summary,
+			Operations: resp.Operations,
+		})
+	}
+	plans := planner.BuildPlans(scan, prompt, inputs, planOpts)
 
 	if dryRun {
 		if jsonOut {
 			return writeJSON(deps.Stdout, map[string]any{
-				"root":             plan.Root,
-				"summary":          plan.Summary,
+				"root":             scan.Root,
 				"model":            resp.Model,
 				"estimated_tokens": estTokens,
-				"operations":       plan.Operations,
-				"warnings":         plan.Warnings,
+				"options":          plans,
+				"summary":          plans[0].Summary,
+				"operations":       plans[0].Operations,
+				"warnings":         plans[0].Warnings,
 			})
 		}
-		printPlanText(deps.Stdout, plan)
+		for i, p := range plans {
+			if len(plans) > 1 {
+				fmt.Fprintf(deps.Stdout, "=== Option %d/%d: %s ===\n", i+1, len(plans), p.Title)
+			}
+			printPlanText(deps.Stdout, p)
+			if i < len(plans)-1 {
+				fmt.Fprintln(deps.Stdout)
+			}
+		}
 		return nil
 	}
+
+	if optionIdx < 1 || optionIdx > len(plans) {
+		return fmt.Errorf("--option %d out of range (available: 1..%d)", optionIdx, len(plans))
+	}
+	plan := plans[optionIdx-1]
 
 	// --yes mode: strict all-or-nothing gate on conflicts/invalid operations.
 	stagedValid, stagedBlocked, _ := plan.Stats()

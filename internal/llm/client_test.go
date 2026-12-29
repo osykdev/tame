@@ -62,7 +62,7 @@ func TestOpenAICompatStructuredSuccessAndEstimate(t *testing.T) {
 				"choices": []map[string]any{
 					{
 						"message": map[string]any{
-							"content": `{"summary":"Grouped receipts and docs","operations":[{"from":"receipt.pdf","to":"finance/receipt.pdf","reason":"financial receipt"},{"from":"spec.md","to":"docs/spec.md","reason":"reuse existing docs folder"}]}`,
+							"content": `{"options":[{"title":"By Topic","summary":"Grouped by topic","operations":[{"from":"receipt.pdf","to":"finance/receipt.pdf","reason":"financial receipt"},{"from":"spec.md","to":"docs/spec.md","reason":"reuse existing docs folder"}]},{"title":"Numbered","summary":"Ordered numbered folders","operations":[{"from":"receipt.pdf","to":"01_finance/receipt.pdf","reason":"numbered finance"},{"from":"spec.md","to":"02_docs/spec.md","reason":"numbered docs"}]},{"title":"By Year","summary":"Grouped by year","operations":[{"from":"receipt.pdf","to":"2026/receipt.pdf","reason":"2026 file"},{"from":"spec.md","to":"2026/spec.md","reason":"2026 file"}]}]}`,
 						},
 					},
 				},
@@ -82,6 +82,9 @@ func TestOpenAICompatStructuredSuccessAndEstimate(t *testing.T) {
 	}
 	if authHeader != "Bearer sk-test-key" {
 		t.Errorf("unexpected auth header %q", authHeader)
+	}
+	if len(resp.Options) != 3 || resp.Options[0].Title != "By Topic" || resp.Options[1].Title != "Numbered" {
+		t.Fatalf("expected 3 options with English titles, got %+v", resp.Options)
 	}
 	if len(resp.Operations) != 2 || resp.Operations[0].To != "finance/receipt.pdf" {
 		t.Fatalf("unexpected operations: %+v", resp.Operations)

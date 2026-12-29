@@ -112,6 +112,8 @@ type Model struct {
 	input   textinput.Model
 
 	scan             *scanner.ScanResult
+	plans            []*planner.Plan
+	activePlanIdx    int
 	plan             *planner.Plan
 	tx               *history.Transaction
 	estimatedTokens  int
@@ -133,10 +135,11 @@ type Model struct {
 	histView         historyViewState
 
 	// Review pane state
-	focus         paneFocus
-	mode          reviewMode
-	collapsed     map[string]bool
-	afterRows     []treeRow
+	focus           paneFocus
+	mode            reviewMode
+	collapsedByPlan map[int]map[string]bool
+	collapsed       map[string]bool
+	afterRows       []treeRow
 	afterCursor   int
 	afterOffset   int
 	beforeCursor  int
@@ -164,12 +167,13 @@ func NewModel(opts Options) Model {
 		state:         StateScanning,
 		width:         110,
 		height:        30,
-		spinner:       sp,
-		input:         ti,
-		focus:         paneBefore,
-		mode:          modeNormal,
-		collapsed:     make(map[string]bool),
-		planningLabel: "Analyzing filenames and building plan...",
+		spinner:         sp,
+		input:           ti,
+		focus:           paneBefore,
+		mode:            modeNormal,
+		collapsedByPlan: make(map[int]map[string]bool),
+		collapsed:       make(map[string]bool),
+		planningLabel:   "Analyzing filenames and building 3 organization strategies...",
 	}
 
 	if opts.NeedsSetup {
@@ -309,11 +313,41 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 
 		if msg.isRefine && m.plan != nil {
-			m.plan = planner.MergeRefinedPlan(m.plan, msg.resp.Summary, msg.usedInput, msg.resp.Operations, m.scan, m.opts.PlanOpts)
-			m.statusMsg = "Plan refined (manual edits & toggles preserved)."
+			refinedOps := msg.resp.Operations
+			refinedSummary := msg.resp.Summary
+			if len(msg.resp.Options) > 0 {
+				refinedOps = msg.resp.Options[0].Operations
+				refinedSummary = msg.resp.Options[0].Summary
+			}
+			merged := planner.MergeRefinedPlan(m.plan, refinedSummary, msg.usedInput, refinedOps, m.scan, m.opts.PlanOpts)
+			m.plan = merged
+			if m.activePlanIdx >= 0 && m.activePlanIdx < len(m.plans) {
+				m.plans[m.activePlanIdx] = merged
+			}
+			m.statusMsg = fmt.Sprintf("Refined option %d/%d (%s); manual edits & toggles preserved.", m.activePlanIdx+1, max(1, len(m.plans)), merged.Title)
 			m.statusIsErr = false
 		} else {
-			m.plan = planner.BuildPlan(m.scan, msg.resp.Summary, msg.usedInput, msg.resp.Operations, m.opts.PlanOpts)
+			inputs := make([]planner.PlanInput, 0, len(msg.resp.Options))
+			if len(msg.resp.Options) > 0 {
+				for _, opt := range msg.resp.Options {
+					inputs = append(inputs, planner.PlanInput{
+						Title:      opt.Title,
+						Summary:    opt.Summary,
+						Operations: opt.Operations,
+					})
+				}
+			} else {
+				inputs = append(inputs, planner.PlanInput{
+					Title:      "Suggested",
+					Summary:    msg.resp.Summary,
+					Operations: msg.resp.Operations,
+				})
+			}
+			m.plans = planner.BuildPlans(m.scan, msg.usedInput, inputs, m.opts.PlanOpts)
+			m.activePlanIdx = 0
+			m.plan = m.plans[0]
+			m.collapsedByPlan = map[int]map[string]bool{0: {}}
+			m.collapsed = m.collapsedByPlan[0]
 			m.statusMsg = ""
 			m.statusIsErr = false
 		}
@@ -506,28 +540,34 @@ func (m Model) handleReviewKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case "left", "h":
-		if m.focus == paneAfter && len(m.afterRows) > 0 {
-			row := m.afterRows[m.afterCursor]
-			if row.isFolder {
-				m.collapsed[row.dir] = true
-				m.rebuildAfterRows()
-			} else if op := m.findOp(row.opID); op != nil {
-				d := planner.DestDir(op.To)
-				m.collapsed[d] = true
-				m.rebuildAfterRows()
-				m.selectFolderRow(d)
-			}
-			m.adjustScroll()
+		if len(m.plans) > 1 {
+			nextIdx := (m.activePlanIdx - 1 + len(m.plans)) % len(m.plans)
+			m.switchPlan(nextIdx)
 		}
 		return m, nil
 
 	case "right", "l":
-		if m.focus == paneAfter && len(m.afterRows) > 0 {
+		if len(m.plans) > 1 {
+			nextIdx := (m.activePlanIdx + 1) % len(m.plans)
+			m.switchPlan(nextIdx)
+		}
+		return m, nil
+
+	case "c":
+		if len(m.afterRows) > 0 && m.afterCursor < len(m.afterRows) {
 			row := m.afterRows[m.afterCursor]
-			if row.isFolder {
-				m.collapsed[row.dir] = false
-				m.rebuildAfterRows()
+			dir := row.dir
+			if !row.isFolder {
+				if op := m.findOp(row.opID); op != nil {
+					dir = planner.DestDir(op.To)
+				}
 			}
+			m.collapsed[dir] = !m.collapsed[dir]
+			m.rebuildAfterRows()
+			if m.collapsed[dir] {
+				m.selectFolderRow(dir)
+			}
+			m.adjustScroll()
 		}
 		return m, nil
 
@@ -820,9 +860,35 @@ func (m *Model) syncAfterFromBefore() {
 	m.selectOpRow(op.ID)
 }
 
+func (m *Model) switchPlan(idx int) {
+	if idx < 0 || idx >= len(m.plans) {
+		return
+	}
+	m.activePlanIdx = idx
+	m.plan = m.plans[idx]
+	if m.collapsedByPlan == nil {
+		m.collapsedByPlan = make(map[int]map[string]bool)
+	}
+	if m.collapsedByPlan[idx] == nil {
+		m.collapsedByPlan[idx] = make(map[string]bool)
+	}
+	m.collapsed = m.collapsedByPlan[idx]
+	m.statusMsg = ""
+	m.statusIsErr = false
+	m.afterOffset = 0
+	m.rebuildAfterRows()
+	if m.focus == paneBefore {
+		m.syncAfterFromBefore()
+	} else {
+		m.afterCursor = 0
+		m.syncBeforeFromAfter()
+	}
+	m.adjustScroll()
+}
+
 func (m *Model) paneVisibleLines() int {
-	// Reserve lines for header, borders, reason/status/input bar, and help bar.
-	reserved := 10
+	// Reserve lines for header, borders, strategy/reason/status/input bar, and help bar.
+	reserved := 11
 	if m.mode != modeNormal {
 		reserved += 3
 	}
@@ -901,6 +967,8 @@ func (m Model) View() string {
 
 func (m *Model) resetToHome() {
 	m.scan = nil
+	m.plans = nil
+	m.activePlanIdx = 0
 	m.plan = nil
 	m.tx = nil
 	m.errMsg = ""
@@ -1006,8 +1074,15 @@ func (m Model) viewReview() string {
 		b.WriteString(lipgloss.NewStyle().MarginLeft(2).Render(box) + "\n")
 	}
 
-	// Reason line for currently focused item.
-	if reason := m.currentReasonLine(); reason != "" {
+	// Strategy & reason lines for currently active option and focused item.
+	if m.plan.Summary != "" {
+		stratLabel := m.plan.Title
+		if len(m.plans) > 1 {
+			stratLabel = fmt.Sprintf("%d/%d %s", m.activePlanIdx+1, len(m.plans), m.plan.Title)
+		}
+		b.WriteString("  " + m.theme.meta.Render(truncateStr(fmt.Sprintf("strategy [%s]: %s", stratLabel, m.plan.Summary), max(30, m.width-4))) + "\n")
+	}
+	if reason := m.currentReasonLine(); reason != "" && reason != m.plan.Summary {
 		b.WriteString("  " + m.theme.meta.Render("reason: "+truncateStr(reason, max(30, m.width-12))) + "\n")
 	}
 
@@ -1054,7 +1129,10 @@ func (m Model) viewReview() string {
 		b.WriteString("  " + m.theme.statusWarn.Render("⚠ "+truncateStr(m.plan.Warnings[0], max(30, m.width-6))) + "\n")
 	}
 
-	help := "[↑/↓] move  [space] toggle  [e] edit dest  [r] re-plan  [a] all  [tab] pane  [enter] apply  [q] quit"
+	help := "[↑/↓] move  [space] toggle  [e] edit dest  [r] re-plan  [c] fold  [a] all  [tab] pane  [enter] apply  [q] quit"
+	if len(m.plans) > 1 {
+		help = fmt.Sprintf("[←/→] plan (%d/%d)  [↑/↓] move  [space] toggle  [e] edit  [r] re-plan  [c] fold  [tab] pane  [enter] apply  [q] quit", m.activePlanIdx+1, len(m.plans))
+	}
 	if m.mode == modeEditFile || m.mode == modeEditFolder || m.mode == modeReplanInput {
 		help = "[enter] confirm  [esc] cancel"
 	}
@@ -1107,13 +1185,47 @@ func (m Model) renderBeforePane(innerW int, vis int) string {
 	return strings.Join(lines, "\n")
 }
 
-func (m Model) renderAfterPane(innerW int, vis int) string {
-	lines := make([]string, 0, vis+1)
+func (m Model) renderAfterHeader(innerW int) string {
 	titleStyle := m.theme.paneTitleDim
 	if m.focus == paneAfter {
 		titleStyle = m.theme.paneTitle
 	}
-	lines = append(lines, titleStyle.Render(truncateStr("After (proposed)", innerW)))
+	if len(m.plans) <= 1 {
+		label := "After (proposed)"
+		if m.plan != nil && m.plan.Title != "" {
+			label = fmt.Sprintf("After · %s", m.plan.Title)
+		}
+		return titleStyle.Render(truncateStr(label, innerW))
+	}
+
+	var parts []string
+	var plainParts []string
+	for i, p := range m.plans {
+		lbl := fmt.Sprintf("%d/%d %s", i+1, len(m.plans), p.Title)
+		if i == m.activePlanIdx {
+			br := "[" + lbl + "]"
+			plainParts = append(plainParts, br)
+			parts = append(parts, m.theme.tabActive.Render(br))
+		} else {
+			plainParts = append(plainParts, lbl)
+			parts = append(parts, m.theme.tabInactive.Render(lbl))
+		}
+	}
+
+	prefixPlain := "After · "
+	fullPlain := prefixPlain + strings.Join(plainParts, "  ")
+	if lipgloss.Width(fullPlain) <= innerW {
+		return titleStyle.Render(prefixPlain) + strings.Join(parts, "  ")
+	}
+
+	// Compact fallback when terminal width is tight: ◀ [1/3 By Topic] ▶
+	compact := fmt.Sprintf("After · ◀ [%d/%d %s] ▶", m.activePlanIdx+1, len(m.plans), m.plan.Title)
+	return titleStyle.Render(truncateStr(compact, innerW))
+}
+
+func (m Model) renderAfterPane(innerW int, vis int) string {
+	lines := make([]string, 0, vis+1)
+	lines = append(lines, m.renderAfterHeader(innerW))
 
 	if len(m.afterRows) == 0 {
 		lines = append(lines, m.theme.dimText.Render("  (no proposed changes)"))
