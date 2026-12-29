@@ -243,3 +243,38 @@ func TestBuildPlansDeduplicatesIdenticalStrategies(t *testing.T) {
 		t.Errorf("unexpected titles: %s, %s", plans[0].Title, plans[1].Title)
 	}
 }
+
+func TestBuildPlansFiltersDegenerateOneFolderPerFilePlan(t *testing.T) {
+	root := t.TempDir()
+	files := []string{"f1.pdf", "f2.pdf", "f3.pdf", "f4.pdf", "f5.pdf", "f6.pdf"}
+	for _, f := range files {
+		writeFixture(t, filepath.Join(root, f))
+	}
+	scan, _ := scanner.Scan(root, scanner.Options{})
+
+	goodOps := []RawOperation{
+		{From: "f1.pdf", To: "docs/f1.pdf"},
+		{From: "f2.pdf", To: "docs/f2.pdf"},
+		{From: "f3.pdf", To: "finance/f3.pdf"},
+		{From: "f4.pdf", To: "finance/f4.pdf"},
+		{From: "f5.pdf", To: "work/f5.pdf"},
+		{From: "f6.pdf", To: "work/f6.pdf"},
+	}
+	badOnePerFile := []RawOperation{
+		{From: "f1.pdf", To: "01_misc/f1.pdf"},
+		{From: "f2.pdf", To: "02_misc/f2.pdf"},
+		{From: "f3.pdf", To: "03_misc/f3.pdf"},
+		{From: "f4.pdf", To: "04_misc/f4.pdf"},
+		{From: "f5.pdf", To: "05_misc/f5.pdf"},
+		{From: "f6.pdf", To: "06_misc/f6.pdf"},
+	}
+
+	plans := BuildPlans(scan, "", []PlanInput{
+		{Title: "By Topic", Summary: "good", Operations: goodOps},
+		{Title: "Broken Numbered", Summary: "bad", Operations: badOnePerFile},
+	}, DefaultOptions())
+
+	if len(plans) != 1 || plans[0].Title != "By Topic" {
+		t.Fatalf("expected degenerate 1-folder-per-file plan to be filtered out, got %+v", plans)
+	}
+}

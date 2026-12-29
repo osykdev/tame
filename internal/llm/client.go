@@ -29,6 +29,7 @@ type PlanRequest struct {
 type PlanOption struct {
 	Title      string                 `json:"title"`
 	Summary    string                 `json:"summary"`
+	Folders    []string               `json:"folders,omitempty"`
 	Operations []planner.RawOperation `json:"operations"`
 }
 
@@ -271,23 +272,31 @@ Strict rules:
 {"summary":"short English summary","operations":[{"from":"orig.pdf","to":"folder/orig.pdf","reason":"brief English rationale"}]}`
 	} else {
 		systemPrompt = `You are tame, a safe local directory organizer.
-Given file metadata (never file contents) and existing top-level directory names, propose EXACTLY 3 genuinely distinct, non-overlapping organizational strategies tailored to the files in this folder.
+Given file metadata (never file contents) and existing top-level directory names, propose EXACTLY 3 genuinely distinct, practical, non-overlapping organizational strategies tailored to this specific folder.
 
 Strict rules:
-1. Propose 3 meaningfully different strategies in "options". The 3 options MUST NOT duplicate each other's folder structure. Adapt the 3 axes dynamically to the files — for example:
-   - Strategy 1: Semantic topic/category grouping (clean descriptive folders)
-   - Strategy 2: Numbered prefix structure (e.g. 01_..., 02_..., 03_...) for ordered scanning/workflow
-   - Strategy 3: A third distinct dimension suited to the files (e.g. by year/timeline, by document type/purpose, by action/archive priority, or by project/source)
-2. In EACH option, return an operation entry for EVERY SINGLE file in "files" (len(operations) must equal len(files)). Never drop or omit files. If a file stays in place, set "to" equal to "from".
-3. Only include files that exist verbatim in "files". Never invent or delete files.
-4. Never use absolute paths, "..", ".git", ".DS_Store", or macOS bundle paths (.app, .pkg, etc.).
-5. Only reuse an existing directory from "existing_dirs" if the file genuinely matches that folder's topic. NEVER force unrelated files into an existing folder just because it exists.
-6. Language rule (CRITICAL):
-   - Every option's "title" (1-3 words, e.g. "By Topic", "Numbered", "By Timeline"), "summary", and each operation's "reason" MUST ALWAYS be written in concise English.
-   - Proposed folder names inside "to" MUST match the primary language of the user's filenames (e.g. Korean folder names like "공문서/", "01_교육/" when files are predominantly Korean; English folder names when files are English).
-7. If "allow_rename" is false, keep every original filename exact (only change its parent folder).
-8. Return ONLY a JSON object with exact shape:
-{"options":[{"title":"By Topic","summary":"Grouped by subject matter","operations":[{"from":"orig.pdf","to":"folder/orig.pdf","reason":"brief English rationale"}]}]}`
+1. CATEGORY-FIRST DESIGN (CRITICAL):
+   - For each option, FIRST design a compact, cohesive list of 3 to 6 unique folder names in "folders" (fewer only if there are fewer than 4 files total), and THEN assign every file in "operations" to one of those folders (or keep at root if truly best).
+   - NEVER create one folder per file. Multiple related files MUST share the same folder.
+   - For numbered strategies (e.g. "01_...", "02_...", "03_..."), number the CATEGORIES (e.g. 4–5 numbered folders), NEVER individual files, and NEVER repeat the same category name with different numbers (never output "02_기타", "03_기타", "05_기타").
+2. SEMANTIC PRECISION & NO LAZY CATCH-ALLS:
+   - Avoid dumping recognizable files into a broad "기타" / "Misc" / "Other" folder. Use a catch-all folder ONLY for genuinely opaque filenames (e.g. raw numeric IDs) and keep it small.
+   - Read the full meaning of filenames rather than matching a single keyword superficially (for example, a military reserve notice like "예비군_교육훈련" is civic/military administration, NOT school/course education; shopping receipts like "Coupang" are shopping/billing; ".json"/config files are dev/config; browser saves like "Safari" are web clips/downloads).
+3. THREE TRULY DIFFERENT DIMENSIONS:
+   - The 3 options MUST use meaningfully different organizing axes adapted to the files — e.g. pick 3 distinct axes from: Topic/Domain, Numbered Priority/Category (01_..., 02_...), Timeline/Year (using dates in filenames or modified timestamps), Purpose/Actionability (e.g. Certificates/Official vs Reference vs Config), or Document Type/Source.
+   - Choose accurate, tailored English titles (1–3 words) rather than repeating generic labels if a sharper dimension fits the files better.
+4. COMPLETENESS & SAFETY:
+   - In EACH option, return an operation entry for EVERY SINGLE file in "files" (len(operations) must equal len(files)). Never drop or omit files.
+   - Only include files that exist verbatim in "files". Never invent or delete files.
+   - Never use absolute paths, "..", ".git", ".DS_Store", or macOS bundle paths (.app, .pkg, etc.).
+   - Only reuse an existing directory from "existing_dirs" if the file genuinely belongs to that folder's topic. NEVER force unrelated files into an existing folder.
+5. LANGUAGE RULE (CRITICAL):
+   - Every option's "title" (1–3 words), "summary", and each operation's "reason" MUST ALWAYS be written in concise English.
+   - Proposed folder names in "folders" and "to" MUST match the primary language of the user's filenames (e.g. natural Korean folder names like "교육_수료", "공문_행정", "01_공문_행정" when files are predominantly Korean; English folder names when files are English).
+6. VERBATIM FILENAMES:
+   - If "allow_rename" is false, copy every filename character-for-character verbatim into "to" (never "fix" typos or unusual characters in filenames; only change the parent folder).
+7. Return ONLY a JSON object with exact shape:
+{"options":[{"title":"By Topic","summary":"Grouped into specific subject categories","folders":["folder_a","folder_b","folder_c"],"operations":[{"from":"orig.pdf","to":"folder_a/orig.pdf","reason":"brief English rationale"}]}]}`
 	}
 
 	files := make([]fileMetadataPayload, 0, len(req.Scan.Entries))
@@ -351,10 +360,14 @@ func multiOptionJSONSchema() map[string]any {
 						"items": map[string]any{
 							"type":                 "object",
 							"additionalProperties": false,
-							"required":             []string{"title", "summary", "operations"},
+							"required":             []string{"title", "summary", "folders", "operations"},
 							"properties": map[string]any{
 								"title":   map[string]any{"type": "string"},
 								"summary": map[string]any{"type": "string"},
+								"folders": map[string]any{
+									"type":  "array",
+									"items": map[string]any{"type": "string"},
+								},
 								"operations": map[string]any{
 									"type": "array",
 									"items": map[string]any{

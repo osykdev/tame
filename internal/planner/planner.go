@@ -75,17 +75,17 @@ type PlanInput struct {
 	Operations []RawOperation
 }
 
-// BuildPlans validates multiple candidate strategies and drops structurally duplicate plans
-// while preserving order so every displayed option is distinct.
+// BuildPlans validates multiple candidate strategies, drops structurally duplicate plans,
+// and filters out degenerate one-folder-per-file plans when healthier strategies exist.
 func BuildPlans(scan *scanner.ScanResult, prompt string, inputs []PlanInput, opts Options) []*Plan {
 	seenSig := make(map[string]bool, len(inputs))
-	plans := make([]*Plan, 0, len(inputs))
+	candidates := make([]*Plan, 0, len(inputs))
 
-	for i, in := range inputs {
+	for _, in := range inputs {
 		p := BuildPlan(scan, in.Summary, prompt, in.Operations, opts)
 		title := strings.TrimSpace(in.Title)
 		if title == "" {
-			title = fmt.Sprintf("Option %d", len(plans)+1)
+			title = fmt.Sprintf("Option %d", len(candidates)+1)
 		}
 		p.Title = title
 
@@ -94,19 +94,56 @@ func BuildPlans(scan *scanner.ScanResult, prompt string, inputs []PlanInput, opt
 			continue
 		}
 		seenSig[sig] = true
-		plans = append(plans, p)
-		if len(plans) == 3 {
-			break
-		}
-		_ = i
+		candidates = append(candidates, p)
 	}
 
-	if len(plans) == 0 && scan != nil {
+	// Filter degenerate 1-folder-per-file plans if at least one well-grouped plan exists.
+	healthy := make([]*Plan, 0, len(candidates))
+	for _, p := range candidates {
+		if !isDegenerateOnePerFile(p) {
+			healthy = append(healthy, p)
+		}
+	}
+	if len(healthy) > 0 {
+		candidates = healthy
+	}
+	if len(candidates) > 3 {
+		candidates = candidates[:3]
+	}
+
+	if len(candidates) == 0 && scan != nil {
 		fallback := BuildPlan(scan, "No changes proposed.", prompt, nil, opts)
 		fallback.Title = "Default"
-		plans = append(plans, fallback)
+		candidates = append(candidates, fallback)
 	}
-	return plans
+	return candidates
+}
+
+func isDegenerateOnePerFile(p *Plan) bool {
+	moved := 0
+	dirCounts := make(map[string]int)
+	for _, op := range p.Operations {
+		if op.Status == StatusNoOp || op.Status == StatusInvalid {
+			continue
+		}
+		d := DestDir(op.To)
+		if d == "." {
+			continue
+		}
+		moved++
+		dirCounts[d]++
+	}
+	// Only flag when a folder has >= 6 moved files and nearly every file got its own unique folder.
+	if moved < 6 {
+		return false
+	}
+	singletons := 0
+	for _, c := range dirCounts {
+		if c == 1 {
+			singletons++
+		}
+	}
+	return len(dirCounts) >= moved-1 && singletons >= moved-1
 }
 
 func planSignature(p *Plan, caseInsensitive bool) string {
@@ -192,20 +229,15 @@ func BuildPlan(scan *scanner.ScanResult, summary string, prompt string, raw []Ra
 		seenFrom[fromKey] = true
 
 		toStr := strings.TrimSpace(r.To)
-		var note string
 		cleanedTo, err := cleanRelativePath(toStr)
 		if err == nil && !opts.AllowRename {
 			origBase := path.Base(entry.RelPath)
 			if path.Base(cleanedTo) != origBase {
-				changedMeaningfully := NormalizeKey(path.Base(cleanedTo), false) != NormalizeKey(origBase, false)
 				dir := path.Dir(cleanedTo)
 				if dir == "." {
 					cleanedTo = origBase
 				} else {
 					cleanedTo = path.Join(dir, origBase)
-				}
-				if changedMeaningfully {
-					note = "preserved original filename (--rename is off)"
 				}
 			}
 		}
@@ -222,7 +254,6 @@ func BuildPlan(scan *scanner.ScanResult, summary string, prompt string, raw []Ra
 			To:       finalTo,
 			Reason:   strings.TrimSpace(r.Reason),
 			Selected: true,
-			Warning:  note,
 		}
 		plan.Operations = append(plan.Operations, op)
 	}
