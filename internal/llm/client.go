@@ -27,6 +27,10 @@ type PlanRequest struct {
 	CurrentPlan *planner.Plan // Non-nil when refining an existing plan (TUI `r`).
 }
 
+// LargeFolderSinglePlanThreshold switches initial planning from 3 strategies to 1 focused
+// strategy when a directory has many files, avoiding output-token truncation and latency spikes.
+const LargeFolderSinglePlanThreshold = 80
+
 // PlanOption represents one distinct organizational strategy returned by the LLM.
 type PlanOption struct {
 	Title      string                 `json:"title"`
@@ -107,7 +111,8 @@ func defaultTemperatureForModel(model string) *float64 {
 type chatCompletionResponse struct {
 	Model   string `json:"model"`
 	Choices []struct {
-		Message struct {
+		FinishReason string `json:"finish_reason"`
+		Message      struct {
 			Content string `json:"content"`
 		} `json:"message"`
 	} `json:"choices"`
@@ -210,18 +215,19 @@ func DetectFolderLanguage(scan *scanner.ScanResult) string {
 
 // EstimateTokens computes a deterministic local pre-flight token estimate.
 func (c *OpenAICompatClient) EstimateTokens(req PlanRequest) int {
-	msgs := buildMessages(req)
+	singleMode := req.CurrentPlan != nil || (req.Scan != nil && len(req.Scan.Entries) > LargeFolderSinglePlanThreshold)
+	msgs := buildMessagesWithMode(req, singleMode)
 	raw, _ := json.Marshal(msgs)
 	// Roughly 4 bytes per token plus framing overhead (higher for initial 3-option schema).
 	overhead := 180
-	if req.CurrentPlan == nil {
+	if !singleMode {
 		overhead = 320
 	}
 	return int(math.Ceil(float64(len(raw))/4.0)) + overhead
 }
 
 // Plan calls the OpenAI-compatible chat completions API with structured JSON outputs
-// and automatic graceful fallback for local servers (e.g. Ollama).
+// and automatic graceful fallback for local servers (e.g. Ollama) and large-folder truncation.
 func (c *OpenAICompatClient) Plan(ctx context.Context, req PlanRequest) (*PlanResponse, error) {
 	if req.Scan == nil || len(req.Scan.Entries) == 0 {
 		return &PlanResponse{
@@ -231,9 +237,23 @@ func (c *OpenAICompatClient) Plan(ctx context.Context, req PlanRequest) (*PlanRe
 		}, nil
 	}
 
-	msgs := buildMessages(req)
+	singleMode := req.CurrentPlan != nil || len(req.Scan.Entries) > LargeFolderSinglePlanThreshold
+	resp, truncated, err := c.planOnce(ctx, req, singleMode)
+	if err != nil && truncated && !singleMode {
+		// Multi-option response hit finish_reason="length": retry once cleanly with 1 focused strategy.
+		fallbackResp, _, fallbackErr := c.planOnce(ctx, req, true)
+		if fallbackErr == nil {
+			return fallbackResp, nil
+		}
+		return nil, fmt.Errorf("3-strategy response was truncated (max output tokens) and single-plan fallback failed: %w", fallbackErr)
+	}
+	return resp, err
+}
+
+func (c *OpenAICompatClient) planOnce(ctx context.Context, req PlanRequest, singleMode bool) (*PlanResponse, bool, error) {
+	msgs := buildMessagesWithMode(req, singleMode)
 	schema := multiOptionJSONSchema()
-	if req.CurrentPlan != nil {
+	if singleMode {
 		schema = singlePlanJSONSchema()
 	}
 
@@ -244,6 +264,7 @@ func (c *OpenAICompatClient) Plan(ctx context.Context, req PlanRequest) (*PlanRe
 	}
 
 	var lastErr error
+	var sawTruncated bool
 	temp := defaultTemperatureForModel(c.Model)
 
 	for idx := 0; idx < len(modes); idx++ {
@@ -268,7 +289,12 @@ func (c *OpenAICompatClient) Plan(ctx context.Context, req PlanRequest) (*PlanRe
 			if (statusCode == http.StatusBadRequest || statusCode == http.StatusUnprocessableEntity) && idx < len(modes)-1 {
 				continue
 			}
-			return nil, err
+			return nil, sawTruncated, err
+		}
+
+		if strings.EqualFold(resp.FinishReason, "length") {
+			sawTruncated = true
+			return nil, true, errors.New("LLM response truncated by max output token limit (finish_reason=length)")
 		}
 
 		parsed, err := parsePlanJSON(resp.Content)
@@ -277,22 +303,23 @@ func (c *OpenAICompatClient) Plan(ctx context.Context, req PlanRequest) (*PlanRe
 			if idx < len(modes)-1 {
 				continue
 			}
-			return nil, lastErr
+			return nil, sawTruncated, lastErr
 		}
 		if resp.Model != "" {
 			parsed.Model = resp.Model
 		} else {
 			parsed.Model = c.Model
 		}
-		return parsed, nil
+		return parsed, false, nil
 	}
 
-	return nil, lastErr
+	return nil, sawTruncated, lastErr
 }
 
 type rawCompletion struct {
-	Content string
-	Model   string
+	Content      string
+	Model        string
+	FinishReason string
 }
 
 func (c *OpenAICompatClient) doRequest(ctx context.Context, payload chatCompletionRequest) (*rawCompletion, int, error) {
@@ -348,12 +375,18 @@ func (c *OpenAICompatClient) doRequest(ctx context.Context, payload chatCompleti
 	}
 
 	return &rawCompletion{
-		Content: decoded.Choices[0].Message.Content,
-		Model:   decoded.Model,
+		Content:      decoded.Choices[0].Message.Content,
+		Model:        decoded.Model,
+		FinishReason: decoded.Choices[0].FinishReason,
 	}, httpResp.StatusCode, nil
 }
 
 func buildMessages(req PlanRequest) []chatMessage {
+	singleMode := req.CurrentPlan != nil || (req.Scan != nil && len(req.Scan.Entries) > LargeFolderSinglePlanThreshold)
+	return buildMessagesWithMode(req, singleMode)
+}
+
+func buildMessagesWithMode(req PlanRequest, singleMode bool) []chatMessage {
 	var systemPrompt string
 	if req.CurrentPlan != nil {
 		systemPrompt = `You are tame, a safe local directory organizer.
@@ -364,8 +397,21 @@ Strict rules:
 2. Only include files that exist verbatim in "files". Never invent or delete files.
 3. Never use absolute paths, "..", ".git", ".DS_Store", or macOS bundle paths (.app, .pkg, etc.).
 4. Preserve entries marked "user_edited": true unless impossible.
-5. Language rule: "summary" and "reason" MUST be concise English. Proposed folder names in "to" MUST match the primary language of the user's filenames (e.g. Korean folder names for Korean files, English for English files).
+5. Language rule: "summary" and "reason" MUST be concise English. Proposed folder names in "to" MUST match "folder_language" in the input JSON.
 6. If "allow_rename" is false, keep every original filename exact (only change its parent folder).
+7. Return ONLY a JSON object:
+{"summary":"short English summary","operations":[{"from":"orig.pdf","to":"folder/orig.pdf","reason":"brief English rationale"}]}`
+	} else if singleMode {
+		systemPrompt = `You are tame, a safe local directory organizer.
+Given file metadata (never file contents), "folder_language", and existing top-level directory names, propose ONE clean, cohesive, practical folder organization plan with 3 to 7 semantic folders.
+
+Strict rules:
+1. Return an operation entry for EVERY SINGLE file in "files" (len(operations) must equal len(files)). Never drop or duplicate files.
+2. Only include files that exist verbatim in "files". Never invent or delete files.
+3. Never use absolute paths, "..", ".git", ".DS_Store", or macOS bundle paths (.app, .pkg, etc.).
+4. Only reuse an existing directory from "existing_dirs" if the file genuinely matches that folder's topic.
+5. Language rule: "summary" and "reason" MUST be concise English. ALL proposed folder names in "to" MUST be written in the language specified by "folder_language".
+6. If "allow_rename" is false, copy every original filename character-for-character verbatim into "to".
 7. Return ONLY a JSON object:
 {"summary":"short English summary","operations":[{"from":"orig.pdf","to":"folder/orig.pdf","reason":"brief English rationale"}]}`
 	} else {

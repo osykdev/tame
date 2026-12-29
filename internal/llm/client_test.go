@@ -238,3 +238,74 @@ func TestOpenAICompatOmitsAndFallsBackOnUnsupportedTemperature(t *testing.T) {
 		t.Errorf("expected 2 attempts, got %d", attempts)
 	}
 }
+
+func TestTruncatedFinishReasonFallsBackToSinglePlan(t *testing.T) {
+	var attempts int32
+	client := NewOpenAICompatClient("https://api.openai.com/v1", "gpt-4o-mini", "sk-test")
+	client.HTTPClient = &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			n := atomic.AddInt32(&attempts, 1)
+			b, _ := io.ReadAll(r.Body)
+			if n == 1 {
+				// First attempt asks for 3 strategies (multi_plan) and simulates finish_reason="length"
+				if !strings.Contains(string(b), `"tame_multi_plan"`) {
+					t.Errorf("expected first attempt to use multi-option schema")
+				}
+				return jsonResponse(http.StatusOK, map[string]any{
+					"model": "gpt-4o-mini",
+					"choices": []map[string]any{
+						{"finish_reason": "length", "message": map[string]any{"content": `{"options":[{"title":"By Topic","summary":"cut off`}},
+					},
+				}), nil
+			}
+			// Fallback attempt must switch cleanly to single-plan schema ("tame_plan")
+			if !strings.Contains(string(b), `"tame_plan"`) {
+				t.Errorf("expected fallback attempt to use single-plan schema, got: %s", string(b))
+			}
+			return jsonResponse(http.StatusOK, map[string]any{
+				"model": "gpt-4o-mini",
+				"choices": []map[string]any{
+					{"finish_reason": "stop", "message": map[string]any{"content": `{"summary":"single plan ok","operations":[{"from":"receipt.pdf","to":"finance/receipt.pdf","reason":"r"}]}`}},
+				},
+			}), nil
+		}),
+	}
+
+	resp, err := client.Plan(context.Background(), PlanRequest{Scan: sampleScan()})
+	if err != nil {
+		t.Fatalf("expected fallback to succeed, got: %v", err)
+	}
+	if atomic.LoadInt32(&attempts) != 2 || len(resp.Options) != 1 || resp.Options[0].Operations[0].To != "finance/receipt.pdf" {
+		t.Fatalf("unexpected fallback result: attempts=%d resp=%+v", attempts, resp)
+	}
+}
+
+func TestLargeFolderAutoUsesSinglePlanMode(t *testing.T) {
+	entries := make([]scanner.FileEntry, LargeFolderSinglePlanThreshold+5)
+	for i := range entries {
+		entries[i] = scanner.FileEntry{RelPath: "f.pdf", Name: "f.pdf", Ext: ".pdf", SizeBytes: 10, ModTime: time.Now().UTC()}
+	}
+	bigScan := &scanner.ScanResult{Root: "/tmp/big", Entries: entries}
+
+	var seenSchema string
+	client := NewOpenAICompatClient("https://api.openai.com/v1", "gpt-4o-mini", "sk-test")
+	client.HTTPClient = &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			b, _ := io.ReadAll(r.Body)
+			seenSchema = string(b)
+			return jsonResponse(http.StatusOK, map[string]any{
+				"model": "gpt-4o-mini",
+				"choices": []map[string]any{
+					{"finish_reason": "stop", "message": map[string]any{"content": `{"summary":"large folder single plan","operations":[]}`}},
+				},
+			}), nil
+		}),
+	}
+
+	if _, err := client.Plan(context.Background(), PlanRequest{Scan: bigScan}); err != nil {
+		t.Fatalf("large folder Plan failed: %v", err)
+	}
+	if !strings.Contains(seenSchema, `"tame_plan"`) || strings.Contains(seenSchema, `"tame_multi_plan"`) {
+		t.Fatalf("expected large folder (>80 files) to use single-plan schema directly")
+	}
+}
