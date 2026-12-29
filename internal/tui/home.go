@@ -70,7 +70,7 @@ func (m Model) homeMenuItems() []homeMenuItem {
 		},
 		{
 			id:    "settings",
-			label: "AI & Settings",
+			label: "LLM & Settings",
 			desc:  fmt.Sprintf("Active: %s", m.opts.EndpointLabel),
 		},
 		{
@@ -144,7 +144,7 @@ func (m Model) viewHome() string {
 	var b strings.Builder
 	b.WriteString("\n")
 
-	statusBadge := m.theme.dimText.Render("AI: ") + m.theme.statusOK.Render(m.opts.EndpointLabel)
+	statusBadge := m.theme.dimText.Render("LLM: ") + m.theme.statusOK.Render(m.opts.EndpointLabel)
 	b.WriteString(renderLogoHeader(
 		m.logoFrame,
 		"Tame chaotic folders with Git-style safety.",

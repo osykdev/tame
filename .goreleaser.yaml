@@ -47,7 +47,7 @@ brews:
       token: "{{ .Env.HOMEBREW_TAP_GITHUB_TOKEN }}"
     directory: Formula
     homepage: https://github.com/osykdev/tame
-    description: "Tame chaotic folders with Git-style safety — AI semantic planning, interactive diff staging, and transactional undo"
+    description: "Tame chaotic folders with Git-style safety — LLM semantic planning, interactive diff staging, and transactional undo"
     license: MIT
     install: |
       bin.install "tame"

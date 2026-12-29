@@ -322,7 +322,7 @@ func BuildPlan(scan *scanner.ScanResult, summary string, prompt string, raw []Ra
 		})
 	}
 	if omitted > 0 && len(raw) > 0 {
-		plan.Warnings = append(plan.Warnings, fmt.Sprintf("AI left %d file(s) unassigned (shown under ./ — press e to assign or r to re-plan)", omitted))
+		plan.Warnings = append(plan.Warnings, fmt.Sprintf("LLM left %d file(s) unassigned (shown under ./ — press e to assign or r to re-plan)", omitted))
 	}
 
 	// Ensure deterministic order by source path.

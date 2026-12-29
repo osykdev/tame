@@ -48,7 +48,7 @@ var providerPresets = []providerPreset{
 	},
 	{
 		ID:          "gemini",
-		Name:        "Gemini (Google AI)",
+		Name:        "Gemini (Google)",
 		Description: "Fetch live Gemini models via OpenAI-compatible API",
 		BaseURL:     "https://generativelanguage.googleapis.com/v1beta/openai",
 		NeedsKey:    true,
@@ -598,9 +598,9 @@ func (m Model) finishSetup() (tea.Model, tea.Cmd) {
 func (m Model) viewSetup() string {
 	var b strings.Builder
 	b.WriteString("\n")
-	subtitle := "First-time AI setup · File contents are never sent."
+	subtitle := "First-time LLM setup · File contents are never sent."
 	if m.setup.fromHome {
-		subtitle = "AI & Provider Settings · Live model discovery from API."
+		subtitle = "LLM & Provider Settings · Live model discovery from API."
 	}
 	b.WriteString(renderLogoHeader(m.logoFrame, subtitle, "", "") + "\n\n")
 
@@ -610,7 +610,7 @@ func (m Model) viewSetup() string {
 
 	switch m.setup.step {
 	case setupStepProvider:
-		content.WriteString(m.theme.paneTitle.Render("Step 1 · Choose your AI provider") + "\n\n")
+		content.WriteString(m.theme.paneTitle.Render("Step 1 · Choose your LLM provider") + "\n\n")
 		for i, p := range providerPresets {
 			prefix := "  "
 			name := p.Name

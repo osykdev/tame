@@ -47,7 +47,7 @@ func TestFirstRunOpenAISetupSavesConfigAndOpensHomeMenu(t *testing.T) {
 	if m.State() != StateSetup {
 		t.Fatalf("expected StateSetup on first run, got %v", m.State())
 	}
-	if !strings.Contains(m.View(), "Choose your AI provider") {
+	if !strings.Contains(m.View(), "Choose your LLM provider") {
 		t.Fatalf("expected provider picker view:\n%s", m.View())
 	}
 
@@ -154,7 +154,7 @@ func TestFirstRunOpenAISetupSavesConfigAndOpensHomeMenu(t *testing.T) {
 
 	// Verify Home Menu renders animated ASCII banner and Mole-style choices
 	homeView := m.View()
-	for _, want := range []string{"github.com/osykdev/tame", "1. Organize current folder", "2. Choose a folder", "3. History & Undo", "4. AI & Settings"} {
+	for _, want := range []string{"github.com/osykdev/tame", "1. Organize current folder", "2. Choose a folder", "3. History & Undo", "4. LLM & Settings"} {
 		if !strings.Contains(homeView, want) {
 			t.Errorf("expected %q in home view:\n%s", want, homeView)
 		}

@@ -54,8 +54,8 @@ Simply run `tame` with no arguments:
 ```bash
 tame
 ```
-- **First run:** Opens an interactive **AI Setup Wizard** where you choose your provider (**OpenAI**, **Gemini**, **Ollama (Local · Free)**, **OpenRouter**, or **Custom**), enter your API key (masked input, saved locally with `0600` permissions), and confirm your model.
-- **Home Menu:** Once connected, choose from **Organize current folder**, **Choose a folder…** (`~/Downloads`, `~/Desktop`, directory browser, or custom path), **History & Undo**, or **AI & Settings**.
+- **First run:** Opens an interactive **LLM Setup Wizard** where you choose your provider (**OpenAI**, **Gemini**, **Ollama (Local · Free)**, **OpenRouter**, or **Custom**), enter your API key once (masked, saved per provider with `0600` permissions — skipped automatically on future visits), and select from a **live, searchable model list** fetched directly from the provider API.
+- **Home Menu:** Once connected, choose from **Organize current folder**, **Choose a folder…** (`~/Downloads`, `~/Desktop`, directory browser, or custom path), **History & Undo**, or **LLM & Settings**.
 
 ### Option 2 — Direct CLI Usage & Manual Config
 

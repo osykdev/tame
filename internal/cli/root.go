@@ -88,7 +88,7 @@ func NewRootCmd(deps Deps) *cobra.Command {
 	rootCmd := &cobra.Command{
 		Use:   "tame [path]",
 		Short: "Tame chaotic folders with Git-style safety",
-		Long: `tame is a safe, Git-style AI directory organizer.
+		Long: `tame is a safe, Git-style LLM directory organizer.
 It sends only file metadata (never file contents), lets you review and edit
 Before/After changes interactively, applies moves atomically, and guarantees undo.`,
 		Args:          cobra.MaximumNArgs(1),
