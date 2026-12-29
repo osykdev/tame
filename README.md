@@ -35,6 +35,7 @@ Rule-based organizers work great for *"put every `.png` into `Images/`"*, but br
 ### Homebrew (macOS & Linux)
 ```bash
 brew tap osykdev/tap
+brew trust --formula osykdev/tap/tame   # Required on newer Homebrew for third-party taps (or `brew trust osykdev/tap`)
 brew install tame
 ```
 
