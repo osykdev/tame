@@ -256,3 +256,15 @@ func TestHeadlessOptionFlagSelectsSecondStrategy(t *testing.T) {
 		t.Fatalf("expected Option 2 destination 01_finance/invoice.pdf: %v", err)
 	}
 }
+
+func TestVersionFlagMatchesSubcommand(t *testing.T) {
+	deps, stdout, _ := testDeps(t, nil)
+	cmd := NewRootCmd(deps)
+	cmd.SetArgs([]string{"--version"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("--version failed: %v", err)
+	}
+	if strings.TrimSpace(stdout.String()) != "tame 0.1.0-test" {
+		t.Fatalf("unexpected --version output: %q", stdout.String())
+	}
+}

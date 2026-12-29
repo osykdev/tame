@@ -30,16 +30,21 @@ func TestConfigPrecedenceAndLocalOllama(t *testing.T) {
 	if cfg.Model != "qwen2.5:7b" || cfg.MaxFiles != 250 {
 		t.Fatalf("unexpected loaded cfg: %+v", cfg)
 	}
-	// Localhost Ollama must validate without API key
+	// Localhost Ollama must validate without API key and ignore unrelated OPENAI_API_KEY
 	if err := cfg.ValidateForPlan(); err != nil {
 		t.Fatalf("expected localhost Ollama to validate without key: %v", err)
 	}
-
-	// Env var precedence: TAME_API_KEY > OPENAI_API_KEY
 	t.Setenv("OPENAI_API_KEY", "sk-openai-12345678")
-	cfg2, _ := Load(cfgPath)
-	if cfg2.APIKey != "sk-openai-12345678" {
-		t.Fatalf("expected OPENAI_API_KEY fallback, got %q", cfg2.APIKey)
+	cfgLocal, _ := Load(cfgPath)
+	if cfgLocal.APIKey != "" {
+		t.Fatalf("expected OPENAI_API_KEY not to clobber Ollama config, got %q", cfgLocal.APIKey)
+	}
+
+	// OpenAI endpoint picks up OPENAI_API_KEY, and TAME_API_KEY overrides all providers
+	openAICfgPath := filepath.Join(t.TempDir(), "openai.yaml")
+	cfgOAI, _ := Load(openAICfgPath)
+	if cfgOAI.APIKey != "sk-openai-12345678" {
+		t.Fatalf("expected OPENAI_API_KEY for OpenAI endpoint, got %q", cfgOAI.APIKey)
 	}
 
 	t.Setenv("TAME_API_KEY", "sk-tame-99999999")
@@ -49,6 +54,30 @@ func TestConfigPrecedenceAndLocalOllama(t *testing.T) {
 	}
 	if MaskKey(cfg3.APIKey) != "sk-t...9999" {
 		t.Fatalf("unexpected mask: %s", MaskKey(cfg3.APIKey))
+	}
+}
+
+func TestOpenAIEnvDoesNotClobberGeminiSavedKey(t *testing.T) {
+	t.Setenv("TAME_API_KEY", "")
+	t.Setenv("OPENAI_API_KEY", "sk-shell-openai-key")
+	t.Setenv("GEMINI_API_KEY", "")
+
+	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+	cfg := Default()
+	cfg.BaseURL = "https://generativelanguage.googleapis.com/v1beta/openai"
+	cfg.Model = "gemini-2.5-flash"
+	cfg.APIKey = "AIza-saved-gemini-key"
+	cfg.SetProviderKey("gemini", "AIza-saved-gemini-key")
+	if err := Save(cfgPath, cfg); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+
+	loaded, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if loaded.APIKey != "AIza-saved-gemini-key" {
+		t.Fatalf("expected Gemini saved key preserved despite OPENAI_API_KEY in shell, got %q", loaded.APIKey)
 	}
 }
 

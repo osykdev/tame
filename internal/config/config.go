@@ -99,10 +99,27 @@ func Load(path string) (*Config, error) {
 	if v := strings.TrimSpace(os.Getenv("TAME_MODEL")); v != "" {
 		cfg.Model = v
 	}
+
+	// TAME_API_KEY always wins as an explicit override; provider-specific env vars
+	// only apply when the active base_url matches that provider (preventing e.g.
+	// OPENAI_API_KEY in a developer's shell from clobbering Gemini/OpenRouter/Ollama).
 	if v := strings.TrimSpace(os.Getenv("TAME_API_KEY")); v != "" {
 		cfg.APIKey = v
-	} else if v := strings.TrimSpace(os.Getenv("OPENAI_API_KEY")); v != "" {
-		cfg.APIKey = v
+	} else {
+		switch ProviderIDForURL(cfg.BaseURL) {
+		case "openai":
+			if v := strings.TrimSpace(os.Getenv("OPENAI_API_KEY")); v != "" {
+				cfg.APIKey = v
+			}
+		case "gemini":
+			if v := strings.TrimSpace(os.Getenv("GEMINI_API_KEY")); v != "" {
+				cfg.APIKey = v
+			}
+		case "openrouter":
+			if v := strings.TrimSpace(os.Getenv("OPENROUTER_API_KEY")); v != "" {
+				cfg.APIKey = v
+			}
+		}
 	}
 
 	return cfg, nil
@@ -145,7 +162,11 @@ func SetValue(path string, key string, value string) (*Config, error) {
 	case "model":
 		cfg.Model = strings.TrimSpace(value)
 	case "api_key":
-		cfg.APIKey = strings.TrimSpace(value)
+		val := strings.TrimSpace(value)
+		cfg.APIKey = val
+		if pid := ProviderIDForURL(cfg.BaseURL); pid != "" && pid != "local" {
+			cfg.SetProviderKey(pid, val)
+		}
 	case "max_files":
 		n, err := strconv.Atoi(strings.TrimSpace(value))
 		if err != nil || n <= 0 {
@@ -184,6 +205,28 @@ func (c *Config) ValidateForPlan() error {
 		return errors.New("API key is required for non-local endpoints (set TAME_API_KEY or OPENAI_API_KEY, or point base_url to local Ollama)")
 	}
 	return nil
+}
+
+// ProviderIDForURL maps a base URL to its canonical provider ID ("openai", "gemini", "openrouter", "local", "custom").
+func ProviderIDForURL(rawURL string) string {
+	if IsLocalURL(rawURL) {
+		return "local"
+	}
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return "custom"
+	}
+	host := strings.ToLower(u.Hostname())
+	switch {
+	case strings.Contains(host, "openai.com"):
+		return "openai"
+	case strings.Contains(host, "googleapis.com"):
+		return "gemini"
+	case strings.Contains(host, "openrouter.ai"):
+		return "openrouter"
+	default:
+		return "custom"
+	}
 }
 
 // DisplayEndpoint returns a short provider/model label for TUI headers.

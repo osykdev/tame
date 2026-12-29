@@ -92,6 +92,7 @@ func NewRootCmd(deps Deps) *cobra.Command {
 It sends only file metadata (never file contents), lets you review and edit
 Before/After changes interactively, applies moves atomically, and guarantees undo.`,
 		Args:          cobra.MaximumNArgs(1),
+		Version:       deps.Version,
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -175,6 +176,7 @@ Before/After changes interactively, applies moves atomically, and guarantees und
 
 	rootCmd.SetOut(deps.Stdout)
 	rootCmd.SetErr(deps.Stderr)
+	rootCmd.SetVersionTemplate("tame {{.Version}}\n")
 
 	rootCmd.Flags().StringVarP(&prompt, "prompt", "p", "", "Natural-language organizing instruction")
 	rootCmd.Flags().BoolVar(&recursive, "recursive", false, "Scan subdirectories recursively (default: top-level files only)")
