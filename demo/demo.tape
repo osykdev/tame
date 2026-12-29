@@ -14,30 +14,39 @@ Enter
 Sleep 500ms
 Show
 
+Type "tame"
+Enter
+Sleep 1800ms
+
+# Select "2. Choose a folder…" or run directly on ./demo-downloads
+Type "q"
+Sleep 400ms
 Type "tame ./demo-downloads"
 Enter
 Sleep 1500ms
 
 # Confirm pre-flight token estimate
 Enter
-Sleep 3000ms
+Sleep 2500ms
 
-# Navigate split-pane After tree and toggle one item
+# Flip across the 3 distinct strategies with Right / Left arrows
+Right
+Sleep 1400ms
+Right
+Sleep 1400ms
+Left
+Sleep 1000ms
+
+# Navigate Before list & edit one destination inline
 Down
 Sleep 400ms
-Space
-Sleep 500ms
-Down
-Sleep 400ms
-
-# Edit destination inline
 Type "e"
 Sleep 400ms
 Ctrl+U
-Type "finance/2026"
-Sleep 600ms
+Type "01_finance/2026"
+Sleep 700ms
 Enter
-Sleep 800ms
+Sleep 900ms
 
 # Apply staged moves
 Enter

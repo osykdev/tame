@@ -1,8 +1,14 @@
 # tame
 
+[![CI](https://github.com/osykdev/tame/actions/workflows/ci.yml/badge.svg)](https://github.com/osykdev/tame/actions/workflows/ci.yml)
+[![Go Version](https://img.shields.io/badge/Go-1.26+-00ADD8?logo=go&logoColor=white)](https://go.dev/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+
 **Tame chaotic folders with Git-style safety.**
 
 `tame` is a lightweight, single-binary Go CLI/TUI that organizes messy directories (like `~/Downloads` or mixed project folders) using BYOK or local LLMs (Ollama), wrapped in Git-like safety guarantees: **Plan → Interactive Before/After Diff & Edit → Atomic Apply → Guaranteed Undo**.
+
+![tame interactive TUI demo](demo/tame-demo.gif)
 
 > **Privacy-first by default:** `tame` never reads or uploads your file contents. It sends only filenames, extensions, sizes, modification dates, and existing top-level folder names — and always shows an upfront token estimate before calling an LLM.
 
