@@ -82,9 +82,26 @@ type chatMessage struct {
 
 type chatCompletionRequest struct {
 	Model          string         `json:"model"`
-	Temperature    float64        `json:"temperature"`
+	Temperature    *float64       `json:"temperature,omitempty"`
 	Messages       []chatMessage  `json:"messages"`
 	ResponseFormat map[string]any `json:"response_format,omitempty"`
+}
+
+func defaultTemperatureForModel(model string) *float64 {
+	lower := strings.ToLower(strings.TrimSpace(model))
+	// Strip provider prefix (e.g. "openai/gpt-5-mini") if present.
+	if idx := strings.LastIndex(lower, "/"); idx >= 0 {
+		lower = lower[idx+1:]
+	}
+	// Reasoning and newer OpenAI families only accept the default temperature (omitted).
+	noTempPrefixes := []string{"o1", "o3", "o4", "gpt-5", "gpt-6"}
+	for _, p := range noTempPrefixes {
+		if strings.HasPrefix(lower, p) {
+			return nil
+		}
+	}
+	t := 0.2
+	return &t
 }
 
 type chatCompletionResponse struct {
@@ -227,16 +244,26 @@ func (c *OpenAICompatClient) Plan(ctx context.Context, req PlanRequest) (*PlanRe
 	}
 
 	var lastErr error
-	for idx, rf := range modes {
+	temp := defaultTemperatureForModel(c.Model)
+
+	for idx := 0; idx < len(modes); idx++ {
+		rf := modes[idx]
 		body := chatCompletionRequest{
 			Model:          c.Model,
-			Temperature:    0.2,
+			Temperature:    temp,
 			Messages:       msgs,
 			ResponseFormat: rf,
 		}
 		resp, statusCode, err := c.doRequest(ctx, body)
 		if err != nil {
 			lastErr = err
+			// If a model rejects custom temperature, strip temperature and retry the SAME schema mode once.
+			if (statusCode == http.StatusBadRequest || statusCode == http.StatusUnprocessableEntity) &&
+				temp != nil && strings.Contains(strings.ToLower(err.Error()), "temperature") {
+				temp = nil
+				idx--
+				continue
+			}
 			// Retry with simpler response_format only on 400/422 format incompatibility.
 			if (statusCode == http.StatusBadRequest || statusCode == http.StatusUnprocessableEntity) && idx < len(modes)-1 {
 				continue

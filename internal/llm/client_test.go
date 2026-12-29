@@ -183,3 +183,58 @@ func TestBuildMessagesNormalizesMacOSNFDToNFC(t *testing.T) {
 		t.Errorf("prompt must not contain raw macOS NFD filename")
 	}
 }
+
+func TestOpenAICompatOmitsAndFallsBackOnUnsupportedTemperature(t *testing.T) {
+	// 1. gpt-6-luna must omit temperature on the very first request
+	var firstBody string
+	c1 := NewOpenAICompatClient("https://api.openai.com/v1", "gpt-6-luna", "sk-test")
+	c1.HTTPClient = &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			b, _ := io.ReadAll(r.Body)
+			firstBody = string(b)
+			return jsonResponse(http.StatusOK, map[string]any{
+				"model": "gpt-6-luna",
+				"choices": []map[string]any{
+					{"message": map[string]any{"content": `{"options":[{"title":"By Topic","summary":"ok","folders":["docs"],"operations":[{"from":"receipt.pdf","to":"docs/receipt.pdf","reason":"r"}]}]}`}},
+				},
+			}), nil
+		}),
+	}
+	if _, err := c1.Plan(context.Background(), PlanRequest{Scan: sampleScan()}); err != nil {
+		t.Fatalf("gpt-6-luna Plan failed: %v", err)
+	}
+	if strings.Contains(firstBody, `"temperature"`) {
+		t.Errorf("expected temperature omitted for gpt-6-luna, got: %s", firstBody)
+	}
+
+	// 2. Future unknown model rejecting temperature retries cleanly without temperature while keeping json_schema
+	var attempts int32
+	c2 := NewOpenAICompatClient("https://api.openai.com/v1", "future-reasoner-x", "sk-test")
+	c2.HTTPClient = &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			n := atomic.AddInt32(&attempts, 1)
+			b, _ := io.ReadAll(r.Body)
+			if n == 1 {
+				return jsonResponse(http.StatusBadRequest, `{"error":{"message":"Unsupported value: 'temperature' does not support 0.2 with this model."}}`), nil
+			}
+			if strings.Contains(string(b), `"temperature"`) {
+				t.Errorf("retry should omit temperature, got: %s", string(b))
+			}
+			if !strings.Contains(string(b), `"json_schema"`) {
+				t.Errorf("retry should preserve json_schema, got: %s", string(b))
+			}
+			return jsonResponse(http.StatusOK, map[string]any{
+				"model": "future-reasoner-x",
+				"choices": []map[string]any{
+					{"message": map[string]any{"content": `{"options":[{"title":"By Topic","summary":"ok","folders":["docs"],"operations":[{"from":"receipt.pdf","to":"docs/receipt.pdf","reason":"r"}]}]}`}},
+				},
+			}), nil
+		}),
+	}
+	if _, err := c2.Plan(context.Background(), PlanRequest{Scan: sampleScan()}); err != nil {
+		t.Fatalf("fallback retry without temperature failed: %v", err)
+	}
+	if atomic.LoadInt32(&attempts) != 2 {
+		t.Errorf("expected 2 attempts, got %d", attempts)
+	}
+}
