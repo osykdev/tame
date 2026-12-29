@@ -55,24 +55,26 @@ func TestFirstRunOpenAISetupSavesConfigAndOpensHomeMenu(t *testing.T) {
 		t.Fatal("expected error for empty API key")
 	}
 
-	// Enter API key -> moves to model step with default gpt-4o-mini
+	// Enter API key -> moves to selectable model list (no typing needed!)
 	m = typeString(m, "sk-demo-12345678")
 	next, _ = m.Update(keyMsg("enter"))
 	m = next.(Model)
 	if m.setup.step != setupStepModel {
 		t.Fatalf("expected setupStepModel, got %v", m.setup.step)
 	}
-	if m.input.Value() != "gpt-4o-mini" {
-		t.Fatalf("expected default model gpt-4o-mini, got %q", m.input.Value())
+	if len(m.setup.modelChoices) < 3 || m.setup.modelChoices[0].ID != "gpt-4o-mini" {
+		t.Fatalf("expected curated OpenAI model list, got %+v", m.setup.modelChoices)
 	}
 
-	// Confirm model -> saves config.yaml and opens StateHome!
+	// Pick second model (gpt-4.1-mini) from list with arrow key + Enter
+	next, _ = m.Update(keyMsg("down"))
+	m = next.(Model)
 	next, _ = m.Update(keyMsg("enter"))
 	m = next.(Model)
 	if m.State() != StateHome {
 		t.Fatalf("expected StateHome after setup, got %v (err=%s)", m.State(), m.setup.errText)
 	}
-	if builtCfg == nil || builtCfg.APIKey != "sk-demo-12345678" || builtCfg.Model != "gpt-4o-mini" {
+	if builtCfg == nil || builtCfg.APIKey != "sk-demo-12345678" || builtCfg.Model != "gpt-4.1-mini" {
 		t.Fatalf("unexpected built config: %+v", builtCfg)
 	}
 
@@ -83,6 +85,38 @@ func TestFirstRunOpenAISetupSavesConfigAndOpensHomeMenu(t *testing.T) {
 	}
 	if fi.Mode().Perm() != 0o600 {
 		t.Errorf("expected config file perms 0600, got %o", fi.Mode().Perm())
+	}
+
+	// Re-open Settings (key 's') -> OpenAI shows [key saved] and SKIPS API key input straight to model list!
+	next, _ = m.Update(keyMsg("s"))
+	m = next.(Model)
+	if m.State() != StateSetup || !strings.Contains(m.View(), "[key saved]") {
+		t.Fatalf("expected [key saved] badge in settings view:\n%s", m.View())
+	}
+	next, _ = m.Update(keyMsg("enter"))
+	m = next.(Model)
+	if m.setup.step != setupStepModel {
+		t.Fatalf("expected saved key to skip setupStepAPIKey straight to setupStepModel, got %v", m.setup.step)
+	}
+	if !strings.Contains(m.View(), "(current)") || m.setup.modelChoices[m.setup.modelCursor].ID != "gpt-4.1-mini" {
+		t.Fatalf("expected current model gpt-4.1-mini pre-selected:\n%s", m.View())
+	}
+
+	// Pressing 'k' on model picker allows editing API key on demand
+	next, _ = m.Update(keyMsg("k"))
+	m = next.(Model)
+	if m.setup.step != setupStepAPIKey {
+		t.Fatalf("expected 'k' to open API key editor, got %v", m.setup.step)
+	}
+	// Esc returns to model list, then Esc returns to provider, Esc returns to Home
+	next, _ = m.Update(keyMsg("esc"))
+	m = next.(Model)
+	next, _ = m.Update(keyMsg("esc"))
+	m = next.(Model)
+	next, _ = m.Update(keyMsg("esc"))
+	m = next.(Model)
+	if m.State() != StateHome {
+		t.Fatalf("expected return to StateHome, got %v", m.State())
 	}
 
 	// Verify Home Menu renders animated ASCII banner and Mole-style choices
@@ -134,15 +168,26 @@ func TestFirstRunOllamaSetupSkipsAPIKeyAndResumesExplicitTarget(t *testing.T) {
 	next, _ = m.Update(keyMsg("enter"))
 	m = next.(Model)
 
-	// Ollama must skip API key step directly to model step
+	// Ollama must skip API key step directly to selectable model list
 	if m.setup.step != setupStepModel {
 		t.Fatalf("expected Ollama to skip API key step straight to setupStepModel, got %v", m.setup.step)
 	}
-	if m.input.Value() != "qwen2.5:7b" {
-		t.Fatalf("expected qwen2.5:7b default for Ollama, got %q", m.input.Value())
+	if len(m.setup.modelChoices) == 0 || m.setup.modelChoices[0].ID != "qwen2.5:7b" {
+		t.Fatalf("expected qwen2.5:7b first in Ollama model list, got %+v", m.setup.modelChoices)
 	}
 
-	// Confirm model -> resumes scanning explicit target path!
+	// Simulate discovered local Ollama models arriving asynchronously
+	next, _ = m.Update(discoveredModelsMsg{
+		providerID: "ollama",
+		baseURL:    "http://localhost:11434/v1",
+		models:     []modelChoice{{ID: "qwen2.5:14b", Description: "Installed locally in Ollama"}},
+	})
+	m = next.(Model)
+	if m.setup.modelChoices[0].ID != "qwen2.5:14b" {
+		t.Fatalf("expected discovered local model prepended, got %+v", m.setup.modelChoices)
+	}
+
+	// Confirm first model from list -> resumes scanning explicit target path!
 	next, _ = m.Update(keyMsg("enter"))
 	m = next.(Model)
 	if m.State() != StateScanning || m.opts.TargetPath != target {

@@ -60,3 +60,34 @@ func TestConfigNonLocalRequiresAPIKey(t *testing.T) {
 		t.Fatal("expected error when non-local endpoint has no API key")
 	}
 }
+
+func TestConfigPerProviderKeyPersistenceAndResolve(t *testing.T) {
+	t.Setenv("OPENAI_API_KEY", "")
+	t.Setenv("GEMINI_API_KEY", "")
+	t.Setenv("OPENROUTER_API_KEY", "")
+	t.Setenv("TAME_API_KEY", "")
+
+	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+	cfg := Default()
+	cfg.BaseURL = "https://api.openai.com/v1"
+	cfg.APIKey = "sk-openai-saved"
+	cfg.SetProviderKey("openai", "sk-openai-saved")
+	cfg.SetProviderKey("gemini", "AIza-gemini-saved")
+	if err := Save(cfgPath, cfg); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+
+	loaded, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if got := loaded.ResolveProviderKey("openai", "https://api.openai.com/v1"); got != "sk-openai-saved" {
+		t.Fatalf("expected openai key, got %q", got)
+	}
+	if got := loaded.ResolveProviderKey("gemini", "https://generativelanguage.googleapis.com/v1beta/openai"); got != "AIza-gemini-saved" {
+		t.Fatalf("expected gemini key, got %q", got)
+	}
+	if got := loaded.ResolveProviderKey("openrouter", "https://openrouter.ai/api/v1"); got != "" {
+		t.Fatalf("expected empty key for unconfigured openrouter, got %q", got)
+	}
+}

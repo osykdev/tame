@@ -262,6 +262,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 
+	case discoveredModelsMsg:
+		return m.handleDiscoveredModels(msg)
+
 	case logoTickMsg:
 		if m.state == StateHome || m.state == StateSetup {
 			m.logoFrame++

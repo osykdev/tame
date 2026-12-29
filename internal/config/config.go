@@ -21,21 +21,23 @@ const (
 
 // Config holds tame's LLM provider and safety configuration.
 type Config struct {
-	Provider string `yaml:"provider" json:"provider"`
-	BaseURL  string `yaml:"base_url" json:"base_url"`
-	Model    string `yaml:"model" json:"model"`
-	APIKey   string `yaml:"api_key" json:"api_key"`
-	MaxFiles int    `yaml:"max_files" json:"max_files"`
+	Provider     string            `yaml:"provider" json:"provider"`
+	BaseURL      string            `yaml:"base_url" json:"base_url"`
+	Model        string            `yaml:"model" json:"model"`
+	APIKey       string            `yaml:"api_key" json:"api_key"`
+	ProviderKeys map[string]string `yaml:"provider_keys,omitempty" json:"provider_keys,omitempty"`
+	MaxFiles     int               `yaml:"max_files" json:"max_files"`
 }
 
 // Default returns a Config populated with sensible defaults.
 func Default() *Config {
 	return &Config{
-		Provider: DefaultProvider,
-		BaseURL:  DefaultBaseURL,
-		Model:    DefaultModel,
-		APIKey:   "",
-		MaxFiles: scanner.DefaultMaxFiles,
+		Provider:     DefaultProvider,
+		BaseURL:      DefaultBaseURL,
+		Model:        DefaultModel,
+		APIKey:       "",
+		ProviderKeys: map[string]string{},
+		MaxFiles:     scanner.DefaultMaxFiles,
 	}
 }
 
@@ -77,6 +79,13 @@ func Load(path string) (*Config, error) {
 			}
 			if fileCfg.APIKey != "" {
 				cfg.APIKey = fileCfg.APIKey
+			}
+			if len(fileCfg.ProviderKeys) > 0 {
+				for k, v := range fileCfg.ProviderKeys {
+					if strings.TrimSpace(v) != "" {
+						cfg.ProviderKeys[strings.ToLower(strings.TrimSpace(k))] = strings.TrimSpace(v)
+					}
+				}
 			}
 			if fileCfg.MaxFiles > 0 {
 				cfg.MaxFiles = fileCfg.MaxFiles
@@ -196,6 +205,55 @@ func (c *Config) DisplayEndpoint() string {
 		}
 	}
 	return c.Model
+}
+
+// ResolveProviderKey finds an already-registered API key for a provider ID or matching base URL
+// across saved per-provider keys, active config key (when URL matches), and provider env vars.
+func (c *Config) ResolveProviderKey(providerID string, baseURL string) string {
+	id := strings.ToLower(strings.TrimSpace(providerID))
+	if c != nil {
+		if c.ProviderKeys != nil {
+			if k := strings.TrimSpace(c.ProviderKeys[id]); k != "" {
+				return k
+			}
+		}
+		if k := strings.TrimSpace(c.APIKey); k != "" {
+			if strings.EqualFold(strings.TrimRight(strings.TrimSpace(c.BaseURL), "/"), strings.TrimRight(strings.TrimSpace(baseURL), "/")) {
+				return k
+			}
+		}
+	}
+
+	switch id {
+	case "openai":
+		if k := strings.TrimSpace(os.Getenv("OPENAI_API_KEY")); k != "" {
+			return k
+		}
+	case "gemini":
+		if k := strings.TrimSpace(os.Getenv("GEMINI_API_KEY")); k != "" {
+			return k
+		}
+	case "openrouter":
+		if k := strings.TrimSpace(os.Getenv("OPENROUTER_API_KEY")); k != "" {
+			return k
+		}
+	}
+	return ""
+}
+
+// SetProviderKey records an API key for providerID inside ProviderKeys.
+func (c *Config) SetProviderKey(providerID string, apiKey string) {
+	if c == nil {
+		return
+	}
+	if c.ProviderKeys == nil {
+		c.ProviderKeys = make(map[string]string)
+	}
+	id := strings.ToLower(strings.TrimSpace(providerID))
+	key := strings.TrimSpace(apiKey)
+	if id != "" && key != "" {
+		c.ProviderKeys[id] = key
+	}
 }
 
 // NeedsSetup reports whether interactive first-run AI configuration should be shown.
