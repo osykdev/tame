@@ -1,0 +1,216 @@
+package tui
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/charmbracelet/bubbles/textinput"
+	"github.com/osykdev/tame/internal/config"
+	"github.com/osykdev/tame/internal/history"
+	"github.com/osykdev/tame/internal/llm"
+	"github.com/osykdev/tame/internal/planner"
+	"github.com/osykdev/tame/internal/scanner"
+)
+
+func TestFirstRunOpenAISetupSavesConfigAndOpensHomeMenu(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+
+	var builtCfg *config.Config
+	m := NewModel(Options{
+		StartMode:  StartHome,
+		NeedsSetup: true,
+		ConfigPath: cfgPath,
+		Config:     config.Default(),
+		NewProvider: func(c *config.Config) llm.Provider {
+			builtCfg = c
+			return &fakeProvider{}
+		},
+		Store: history.NewStore(t.TempDir()),
+	})
+
+	if m.State() != StateSetup {
+		t.Fatalf("expected StateSetup on first run, got %v", m.State())
+	}
+	if !strings.Contains(m.View(), "Choose your AI provider") {
+		t.Fatalf("expected provider picker view:\n%s", m.View())
+	}
+
+	// Select OpenAI (index 0) -> moves to masked API key step
+	next, _ := m.Update(keyMsg("enter"))
+	m = next.(Model)
+	if m.setup.step != setupStepAPIKey {
+		t.Fatalf("expected setupStepAPIKey, got %v", m.setup.step)
+	}
+	if m.input.EchoMode != textinput.EchoPassword {
+		t.Fatalf("expected masked password input for API key")
+	}
+
+	// Submitting empty key must show validation error
+	next, _ = m.Update(keyMsg("enter"))
+	m = next.(Model)
+	if m.setup.errText == "" {
+		t.Fatal("expected error for empty API key")
+	}
+
+	// Enter API key -> moves to model step with default gpt-4o-mini
+	m = typeString(m, "sk-demo-12345678")
+	next, _ = m.Update(keyMsg("enter"))
+	m = next.(Model)
+	if m.setup.step != setupStepModel {
+		t.Fatalf("expected setupStepModel, got %v", m.setup.step)
+	}
+	if m.input.Value() != "gpt-4o-mini" {
+		t.Fatalf("expected default model gpt-4o-mini, got %q", m.input.Value())
+	}
+
+	// Confirm model -> saves config.yaml and opens StateHome!
+	next, _ = m.Update(keyMsg("enter"))
+	m = next.(Model)
+	if m.State() != StateHome {
+		t.Fatalf("expected StateHome after setup, got %v (err=%s)", m.State(), m.setup.errText)
+	}
+	if builtCfg == nil || builtCfg.APIKey != "sk-demo-12345678" || builtCfg.Model != "gpt-4o-mini" {
+		t.Fatalf("unexpected built config: %+v", builtCfg)
+	}
+
+	// Verify persisted file has 0600 permissions
+	fi, err := os.Stat(cfgPath)
+	if err != nil {
+		t.Fatalf("expected saved config file: %v", err)
+	}
+	if fi.Mode().Perm() != 0o600 {
+		t.Errorf("expected config file perms 0600, got %o", fi.Mode().Perm())
+	}
+
+	// Verify Home Menu renders expected choices
+	homeView := m.View()
+	for _, want := range []string{"Organize current folder", "Choose a folder", "History & Undo", "AI & Settings"} {
+		if !strings.Contains(homeView, want) {
+			t.Errorf("expected %q in home view:\n%s", want, homeView)
+		}
+	}
+}
+
+func TestFirstRunOllamaSetupSkipsAPIKeyAndResumesExplicitTarget(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+	target := t.TempDir()
+	_ = os.WriteFile(filepath.Join(target, "a.pdf"), []byte("pdf"), 0o644)
+
+	m := NewModel(Options{
+		StartMode:  StartScan,
+		NeedsSetup: true,
+		TargetPath: target,
+		ConfigPath: cfgPath,
+		Config:     config.Default(),
+		NewProvider: func(c *config.Config) llm.Provider {
+			return &fakeProvider{}
+		},
+		Store: history.NewStore(t.TempDir()),
+	})
+
+	// Move down twice to Ollama (index 2: OpenAI=0, Gemini=1, Ollama=2)
+	next, _ := m.Update(keyMsg("down"))
+	m = next.(Model)
+	next, _ = m.Update(keyMsg("down"))
+	m = next.(Model)
+	next, _ = m.Update(keyMsg("enter"))
+	m = next.(Model)
+
+	// Ollama must skip API key step directly to model step
+	if m.setup.step != setupStepModel {
+		t.Fatalf("expected Ollama to skip API key step straight to setupStepModel, got %v", m.setup.step)
+	}
+	if m.input.Value() != "qwen2.5:7b" {
+		t.Fatalf("expected qwen2.5:7b default for Ollama, got %q", m.input.Value())
+	}
+
+	// Confirm model -> resumes scanning explicit target path!
+	next, _ = m.Update(keyMsg("enter"))
+	m = next.(Model)
+	if m.State() != StateScanning || m.opts.TargetPath != target {
+		t.Fatalf("expected StateScanning for %s, got state=%v target=%s", target, m.State(), m.opts.TargetPath)
+	}
+}
+
+func TestHomeFolderPickerAndHistoryUndo(t *testing.T) {
+	root := t.TempDir()
+	_ = os.MkdirAll(filepath.Join(root, "finance"), 0o755)
+	movedPath := filepath.Join(root, "finance", "receipt.pdf")
+	_ = os.WriteFile(movedPath, []byte("receipt-bytes"), 0o644)
+	fi, _ := os.Stat(movedPath)
+
+	store := history.NewStore(t.TempDir())
+	tx := &history.Transaction{
+		ID:          "20261229-150000-abcd",
+		Timestamp:   time.Now().UTC(),
+		Root:        root,
+		Status:      history.StatusApplied,
+		Moves:       []history.RecordedMove{{From: "receipt.pdf", To: "finance/receipt.pdf", SizeBytes: fi.Size(), ModTime: fi.ModTime().UTC()}},
+		CreatedDirs: []string{"finance"},
+	}
+	if err := store.Save(tx); err != nil {
+		t.Fatalf("Save tx: %v", err)
+	}
+
+	m := NewModel(Options{
+		StartMode:     StartHome,
+		NeedsSetup:    false,
+		ConfigPath:    filepath.Join(t.TempDir(), "config.yaml"),
+		Config:        config.Default(),
+		Provider:      &fakeProvider{},
+		EndpointLabel: "openai/gpt-4o-mini",
+		Store:         store,
+		ScanOpts:      scanner.Options{},
+		PlanOpts:      planner.DefaultOptions(),
+	})
+
+	// 1. Open "History & Undo" (index 2) and undo transaction right inside TUI
+	next, _ := m.Update(keyMsg("down"))
+	m = next.(Model)
+	next, _ = m.Update(keyMsg("down"))
+	m = next.(Model)
+	next, _ = m.Update(keyMsg("enter"))
+	m = next.(Model)
+	if m.State() != StateHistory {
+		t.Fatalf("expected StateHistory, got %v", m.State())
+	}
+
+	next, _ = m.Update(keyMsg("u"))
+	m = next.(Model)
+	if _, err := os.Stat(filepath.Join(root, "receipt.pdf")); err != nil {
+		t.Fatalf("expected receipt.pdf restored via TUI history undo: %v", err)
+	}
+
+	// Return to Home menu via Esc
+	next, _ = m.Update(keyMsg("esc"))
+	m = next.(Model)
+	if m.State() != StateHome {
+		t.Fatalf("expected return to StateHome, got %v", m.State())
+	}
+
+	// 2. Open "Choose a folder..." (index 1) -> "Type a custom path..." -> enter root
+	m.homeCursor = 1
+	next, _ = m.Update(keyMsg("enter"))
+	m = next.(Model)
+	if m.State() != StateFolderPicker {
+		t.Fatalf("expected StateFolderPicker, got %v", m.State())
+	}
+
+	// Select last item ("Type a custom path…")
+	m.picker.cursor = len(m.picker.quickItems) - 1
+	next, _ = m.Update(keyMsg("enter"))
+	m = next.(Model)
+	if !m.picker.typingPath {
+		t.Fatal("expected typingPath mode")
+	}
+
+	m.input.SetValue(root)
+	next, _ = m.Update(keyMsg("enter"))
+	m = next.(Model)
+	if m.State() != StateScanning || m.opts.TargetPath != root {
+		t.Fatalf("expected StateScanning for %s, got state=%v target=%s", root, m.State(), m.opts.TargetPath)
+	}
+}

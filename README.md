@@ -47,20 +47,29 @@ CGO_ENABLED=0 go build -o ./bin/tame ./cmd/tame
 
 ## Quick Start
 
-### 1. Configure your LLM (BYOK or Local Ollama)
+### Option 1 — Interactive Launcher & First-Run Setup (Recommended)
 
-Initialize `~/.config/tame/config.yaml`:
+Simply run `tame` with no arguments:
+```bash
+tame
+```
+- **First run:** Opens an interactive **AI Setup Wizard** where you choose your provider (**OpenAI**, **Gemini**, **Ollama (Local · Free)**, **OpenRouter**, or **Custom**), enter your API key (masked input, saved locally with `0600` permissions), and confirm your model.
+- **Home Menu:** Once connected, choose from **Organize current folder**, **Choose a folder…** (`~/Downloads`, `~/Desktop`, directory browser, or custom path), **History & Undo**, or **AI & Settings**.
+
+### Option 2 — Direct CLI Usage & Manual Config
+
+Initialize `~/.config/tame/config.yaml` via CLI if you prefer headless setup:
 ```bash
 tame config init
 ```
 
-**Option A — Local Ollama (free, 100% private, no API key required):**
+**Local Ollama (free, 100% private, no API key required):**
 ```bash
 tame config set base_url http://localhost:11434/v1
 tame config set model qwen2.5:7b
 ```
 
-**Option B — OpenAI / OpenRouter / Gemini (OpenAI-compatible):**
+**OpenAI / OpenRouter / Gemini (OpenAI-compatible):**
 ```bash
 export OPENAI_API_KEY="sk-..."   # or TAME_API_KEY
 # Optional overrides:
@@ -68,16 +77,13 @@ export OPENAI_API_KEY="sk-..."   # or TAME_API_KEY
 # tame config set model openai/gpt-4o-mini
 ```
 
-### 2. Organize interactively
+**Organize a folder directly:**
 ```bash
 tame ~/Downloads
-```
-With a custom instruction:
-```bash
 tame ~/Downloads -p "group receipts and invoices by year under finance/"
 ```
 
-### 3. Undo anytime
+**Undo anytime:**
 ```bash
 tame undo            # reverts the latest transaction
 tame undo <tx-id>    # reverts a specific transaction

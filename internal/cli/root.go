@@ -93,8 +93,9 @@ Before/After changes interactively, applies moves atomically, and guarantees und
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			hasExplicitPath := len(args) == 1
 			target := "."
-			if len(args) == 1 {
+			if hasExplicitPath {
 				target = args[0]
 			}
 
@@ -115,9 +116,6 @@ Before/After changes interactively, applies moves atomically, and guarantees und
 			if maxFiles > 0 {
 				cfg.MaxFiles = maxFiles
 			}
-			if err := cfg.ValidateForPlan(); err != nil {
-				return err
-			}
 
 			store, err := deps.resolveHistoryStore()
 			if err != nil {
@@ -132,13 +130,35 @@ Before/After changes interactively, applies moves atomically, and guarantees und
 			planOpts := planner.DefaultOptions()
 			planOpts.AllowRename = allowRename
 
-			provider := deps.NewProvider(cfg)
-
 			if dryRun || yes {
+				if err := cfg.ValidateForPlan(); err != nil {
+					return err
+				}
+				provider := deps.NewProvider(cfg)
 				return runHeadless(cmd.Context(), deps, target, prompt, scanOpts, planOpts, cfg, provider, store, dryRun, jsonOut)
 			}
 
+			needsSetup := config.NeedsSetup(cfgPath, cfg)
+			if urlOverride != "" && cfg.ValidateForPlan() == nil {
+				needsSetup = false
+			}
+
+			startMode := tui.StartHome
+			if hasExplicitPath {
+				startMode = tui.StartScan
+			}
+
+			var provider llm.Provider
+			if !needsSetup {
+				provider = deps.NewProvider(cfg)
+			}
+
 			_, err = deps.RunTUI(tui.Options{
+				StartMode:     startMode,
+				NeedsSetup:    needsSetup,
+				ConfigPath:    cfgPath,
+				Config:        cfg,
+				NewProvider:   deps.NewProvider,
 				TargetPath:    target,
 				ScanOpts:      scanOpts,
 				PlanOpts:      planOpts,

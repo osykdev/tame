@@ -198,6 +198,28 @@ func (c *Config) DisplayEndpoint() string {
 	return c.Model
 }
 
+// NeedsSetup reports whether interactive first-run AI configuration should be shown.
+func NeedsSetup(path string, cfg *Config) bool {
+	if cfg == nil {
+		return true
+	}
+	if cfg.ValidateForPlan() != nil {
+		return true
+	}
+	// If config file does not exist and no env overrides were supplied, run onboarding.
+	if path != "" {
+		if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
+			hasEnv := strings.TrimSpace(os.Getenv("TAME_API_KEY")) != "" ||
+				strings.TrimSpace(os.Getenv("OPENAI_API_KEY")) != "" ||
+				strings.TrimSpace(os.Getenv("TAME_BASE_URL")) != ""
+			if !hasEnv {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // MaskKey hides most of an API key for safe display.
 func MaskKey(key string) string {
 	k := strings.TrimSpace(key)

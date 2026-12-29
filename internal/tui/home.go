@@ -1,0 +1,589 @@
+package tui
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+
+	"github.com/charmbracelet/bubbles/textinput"
+	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
+	"github.com/osykdev/tame/internal/executor"
+	"github.com/osykdev/tame/internal/history"
+)
+
+type homeMenuItem struct {
+	id    string
+	label string
+	desc  string
+}
+
+type folderOption struct {
+	label string
+	path  string
+	isDir bool
+}
+
+type folderPickerState struct {
+	browseMode  bool // false = quick shortcuts + enter path; true = directory browser
+	typingPath  bool
+	cursor      int
+	offset      int
+	currentDir  string
+	quickItems  []folderOption
+	browseItems []folderOption
+	errText     string
+}
+
+type historyViewState struct {
+	txs           []*history.Transaction
+	cursor        int
+	confirmModTx  *history.Transaction
+	confirmModCnt int
+	notice        string
+	noticeIsErr   bool
+}
+
+func (m Model) homeMenuItems() []homeMenuItem {
+	cwd, err := os.Getwd()
+	if err != nil {
+		cwd = "."
+	}
+	return []homeMenuItem{
+		{
+			id:    "current",
+			label: "Organize current folder",
+			desc:  cwd,
+		},
+		{
+			id:    "pick",
+			label: "Choose a folder…",
+			desc:  "Pick ~/Downloads, ~/Desktop, browse directories, or type a path",
+		},
+		{
+			id:    "history",
+			label: "History & Undo",
+			desc:  "Review past transactions and roll back safely",
+		},
+		{
+			id:    "settings",
+			label: "AI & Settings",
+			desc:  fmt.Sprintf("Active: %s", m.opts.EndpointLabel),
+		},
+		{
+			id:    "quit",
+			label: "Quit",
+			desc:  "Exit tame",
+		},
+	}
+}
+
+func (m Model) handleHomeKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	items := m.homeMenuItems()
+	switch msg.String() {
+	case "q", "esc":
+		return m, tea.Quit
+	case "up", "k":
+		if m.homeCursor > 0 {
+			m.homeCursor--
+		}
+		return m, nil
+	case "down", "j":
+		if m.homeCursor < len(items)-1 {
+			m.homeCursor++
+		}
+		return m, nil
+	case "enter":
+		selected := items[m.homeCursor]
+		m.homeNotice = ""
+		switch selected.id {
+		case "current":
+			m.opts.TargetPath = "."
+			m.launchedFromHome = true
+			m.state = StateScanning
+			return m, tea.Batch(m.spinner.Tick, m.scanCmd())
+		case "pick":
+			m.enterFolderPicker()
+			return m, nil
+		case "history":
+			m.enterHistoryView()
+			return m, nil
+		case "settings":
+			m.enterSetup(true, "")
+			return m, nil
+		case "quit":
+			return m, tea.Quit
+		}
+	}
+	return m, nil
+}
+
+func (m Model) viewHome() string {
+	var b strings.Builder
+	b.WriteString("\n")
+	b.WriteString("  " + m.theme.title.Render("tame") + "  " + m.theme.meta.Render("Git-style AI folder organizer") + "\n")
+	b.WriteString("  " + m.theme.dimText.Render("AI: ") + m.theme.statusOK.Render(m.opts.EndpointLabel) + "\n\n")
+
+	items := m.homeMenuItems()
+	boxW := min(78, max(52, m.width-4))
+	var content strings.Builder
+	for i, item := range items {
+		prefix := "  "
+		title := item.label
+		if i == m.homeCursor {
+			prefix = "▸ "
+			title = m.theme.paneTitle.Render(item.label)
+		}
+		content.WriteString(fmt.Sprintf("%s%s\n    %s\n", prefix, title, m.theme.dimText.Render(truncateStr(item.desc, boxW-8))))
+		if i < len(items)-1 {
+			content.WriteString("\n")
+		}
+	}
+
+	box := m.theme.activeBorder.Width(boxW).Render(strings.TrimRight(content.String(), "\n"))
+	b.WriteString(lipgloss.NewStyle().MarginLeft(2).Render(box) + "\n")
+
+	if m.homeNotice != "" {
+		b.WriteString("\n  " + m.theme.statusOK.Render(m.homeNotice) + "\n")
+	}
+
+	b.WriteString("\n  " + m.theme.helpBar.Render("[↑/↓] move   [enter] select   [q] quit") + "\n")
+	return b.String()
+}
+
+// --- Folder Picker ---
+
+func (m *Model) enterFolderPicker() {
+	m.state = StateFolderPicker
+	m.picker = folderPickerState{
+		browseMode: false,
+		typingPath: false,
+		cursor:     0,
+	}
+
+	home, _ := os.UserHomeDir()
+	cwd, _ := os.Getwd()
+
+	addIfExists := func(label, p string) {
+		if p == "" {
+			return
+		}
+		if fi, err := os.Stat(p); err == nil && fi.IsDir() {
+			m.picker.quickItems = append(m.picker.quickItems, folderOption{label: label, path: p, isDir: true})
+		}
+	}
+
+	if home != "" {
+		addIfExists("~/Downloads", filepath.Join(home, "Downloads"))
+		addIfExists("~/Desktop", filepath.Join(home, "Desktop"))
+		addIfExists("~/Documents", filepath.Join(home, "Documents"))
+	}
+	if cwd != "" {
+		addIfExists("Current directory", cwd)
+	}
+	m.picker.quickItems = append(m.picker.quickItems,
+		folderOption{label: "Browse directories…", path: "__browse__"},
+		folderOption{label: "Type a custom path…", path: "__type__"},
+	)
+
+	if home != "" {
+		m.picker.currentDir = home
+	} else {
+		m.picker.currentDir = cwd
+	}
+}
+
+func (m *Model) loadBrowseDir(dir string) {
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		m.picker.errText = err.Error()
+		return
+	}
+	entries, err := os.ReadDir(abs)
+	if err != nil {
+		m.picker.errText = err.Error()
+		return
+	}
+	m.picker.currentDir = abs
+	m.picker.cursor = 0
+	m.picker.offset = 0
+	m.picker.errText = ""
+
+	items := []folderOption{
+		{label: "✓ Organize this folder", path: "__select_current__"},
+	}
+	parent := filepath.Dir(abs)
+	if parent != abs {
+		items = append(items, folderOption{label: ".. (parent directory)", path: parent, isDir: true})
+	}
+
+	var dirs []string
+	for _, e := range entries {
+		if e.IsDir() && !strings.HasPrefix(e.Name(), ".") {
+			dirs = append(dirs, e.Name())
+		}
+	}
+	sort.Strings(dirs)
+	for _, d := range dirs {
+		items = append(items, folderOption{
+			label: d + "/",
+			path:  filepath.Join(abs, d),
+			isDir: true,
+		})
+	}
+	m.picker.browseItems = items
+}
+
+func expandPath(p string) string {
+	trimmed := strings.TrimSpace(p)
+	if trimmed == "~" || strings.HasPrefix(trimmed, "~/") {
+		if home, err := os.UserHomeDir(); err == nil {
+			if trimmed == "~" {
+				return home
+			}
+			return filepath.Join(home, trimmed[2:])
+		}
+	}
+	return trimmed
+}
+
+func (m Model) handleFolderPickerKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	key := msg.String()
+
+	if m.picker.typingPath {
+		switch key {
+		case "esc":
+			m.picker.typingPath = false
+			m.picker.errText = ""
+			m.input.Blur()
+			return m, nil
+		case "enter":
+			target := expandPath(m.input.Value())
+			fi, err := os.Stat(target)
+			if err != nil || !fi.IsDir() {
+				m.picker.errText = fmt.Sprintf("Directory not found: %s", target)
+				return m, nil
+			}
+			m.picker.typingPath = false
+			m.input.Blur()
+			m.opts.TargetPath = target
+			m.launchedFromHome = true
+			m.state = StateScanning
+			return m, tea.Batch(m.spinner.Tick, m.scanCmd())
+		default:
+			var cmd tea.Cmd
+			m.input, cmd = m.input.Update(msg)
+			m.picker.errText = ""
+			return m, cmd
+		}
+	}
+
+	if m.picker.browseMode {
+		items := m.picker.browseItems
+		vis := max(8, m.height-12)
+		switch key {
+		case "esc", "q":
+			m.picker.browseMode = false
+			m.picker.cursor = 0
+			m.picker.errText = ""
+			return m, nil
+		case "up", "k":
+			if m.picker.cursor > 0 {
+				m.picker.cursor--
+				if m.picker.cursor < m.picker.offset {
+					m.picker.offset = m.picker.cursor
+				}
+			}
+			return m, nil
+		case "down", "j":
+			if m.picker.cursor < len(items)-1 {
+				m.picker.cursor++
+				if m.picker.cursor >= m.picker.offset+vis {
+					m.picker.offset = m.picker.cursor - vis + 1
+				}
+			}
+			return m, nil
+		case "s":
+			m.opts.TargetPath = m.picker.currentDir
+			m.launchedFromHome = true
+			m.state = StateScanning
+			return m, tea.Batch(m.spinner.Tick, m.scanCmd())
+		case "enter", "right", "l":
+			if len(items) == 0 {
+				return m, nil
+			}
+			sel := items[m.picker.cursor]
+			if sel.path == "__select_current__" {
+				m.opts.TargetPath = m.picker.currentDir
+				m.launchedFromHome = true
+				m.state = StateScanning
+				return m, tea.Batch(m.spinner.Tick, m.scanCmd())
+			}
+			m.loadBrowseDir(sel.path)
+			return m, nil
+		case "left", "h":
+			parent := filepath.Dir(m.picker.currentDir)
+			if parent != m.picker.currentDir {
+				m.loadBrowseDir(parent)
+			}
+			return m, nil
+		}
+		return m, nil
+	}
+
+	// Quick shortcuts mode
+	items := m.picker.quickItems
+	switch key {
+	case "esc", "q":
+		m.state = StateHome
+		return m, nil
+	case "up", "k":
+		if m.picker.cursor > 0 {
+			m.picker.cursor--
+		}
+		return m, nil
+	case "down", "j":
+		if m.picker.cursor < len(items)-1 {
+			m.picker.cursor++
+		}
+		return m, nil
+	case "enter":
+		sel := items[m.picker.cursor]
+		switch sel.path {
+		case "__browse__":
+			m.picker.browseMode = true
+			m.loadBrowseDir(m.picker.currentDir)
+			return m, nil
+		case "__type__":
+			m.picker.typingPath = true
+			m.picker.errText = ""
+			m.input.EchoMode = textinput.EchoNormal
+			m.input.Placeholder = "~/Downloads or /path/to/folder"
+			m.input.SetValue("")
+			m.input.Focus()
+			return m, textinput.Blink
+		default:
+			m.opts.TargetPath = sel.path
+			m.launchedFromHome = true
+			m.state = StateScanning
+			return m, tea.Batch(m.spinner.Tick, m.scanCmd())
+		}
+	}
+	return m, nil
+}
+
+func (m Model) viewFolderPicker() string {
+	var b strings.Builder
+	b.WriteString("\n")
+	b.WriteString("  " + m.theme.title.Render("tame · Choose a Folder") + "\n\n")
+
+	boxW := min(78, max(52, m.width-4))
+	var content strings.Builder
+
+	if m.picker.typingPath {
+		content.WriteString(m.theme.paneTitle.Render("Enter folder path") + "\n\n")
+		content.WriteString("Path: " + m.input.View() + "\n")
+		content.WriteString(m.theme.dimText.Render("Supports ~ expansion (e.g. ~/Downloads or /tmp/tame-playground)") + "\n")
+	} else if m.picker.browseMode {
+		content.WriteString(m.theme.paneTitle.Render(truncateStr(m.picker.currentDir, boxW-6)) + "\n\n")
+		vis := max(8, m.height-12)
+		start := m.picker.offset
+		end := min(len(m.picker.browseItems), start+vis)
+		for i := start; i < end; i++ {
+			item := m.picker.browseItems[i]
+			prefix := "  "
+			label := item.label
+			if i == m.picker.cursor {
+				prefix = "▸ "
+				label = m.theme.paneTitle.Render(item.label)
+			}
+			content.WriteString(prefix + label + "\n")
+		}
+	} else {
+		for i, item := range m.picker.quickItems {
+			prefix := "  "
+			label := item.label
+			if i == m.picker.cursor {
+				prefix = "▸ "
+				label = m.theme.paneTitle.Render(item.label)
+			}
+			if item.isDir {
+				content.WriteString(fmt.Sprintf("%s%s  %s\n", prefix, label, m.theme.dimText.Render(truncateStr(item.path, boxW-26))))
+			} else {
+				content.WriteString(fmt.Sprintf("%s%s\n", prefix, label))
+			}
+		}
+	}
+
+	if m.picker.errText != "" {
+		content.WriteString("\n" + m.theme.statusErr.Render("error: "+m.picker.errText))
+	}
+
+	box := m.theme.activeBorder.Width(boxW).Render(strings.TrimRight(content.String(), "\n"))
+	b.WriteString(lipgloss.NewStyle().MarginLeft(2).Render(box) + "\n\n")
+
+	if m.picker.typingPath {
+		b.WriteString("  " + m.theme.helpBar.Render("[enter] open folder   [esc] back") + "\n")
+	} else if m.picker.browseMode {
+		b.WriteString("  " + m.theme.helpBar.Render("[↑/↓] move   [enter/→] open   [←] parent   [s] organize this folder   [esc] back") + "\n")
+	} else {
+		b.WriteString("  " + m.theme.helpBar.Render("[↑/↓] move   [enter] select   [esc] back to menu") + "\n")
+	}
+	return b.String()
+}
+
+// --- History & Undo View ---
+
+func (m *Model) enterHistoryView() {
+	m.state = StateHistory
+	m.histView = historyViewState{}
+	if m.opts.Store != nil {
+		txs, err := m.opts.Store.List(20)
+		if err != nil {
+			m.histView.notice = err.Error()
+			m.histView.noticeIsErr = true
+			return
+		}
+		m.histView.txs = txs
+	}
+}
+
+func (m Model) handleHistoryKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	key := msg.String()
+
+	if m.histView.confirmModTx != nil {
+		switch key {
+		case "y", "enter":
+			tx := m.histView.confirmModTx
+			m.histView.confirmModTx = nil
+			if err := executor.ExecuteUndo(tx, m.opts.Store, true); err != nil {
+				m.histView.notice = err.Error()
+				m.histView.noticeIsErr = true
+			} else {
+				m.histView.notice = fmt.Sprintf("✓ Reverted %d file(s) from %s", len(tx.Moves), tx.ID)
+				m.histView.noticeIsErr = false
+				m.refreshHistoryList()
+			}
+			return m, nil
+		case "n", "esc":
+			m.histView.confirmModTx = nil
+			m.histView.notice = "Undo cancelled."
+			m.histView.noticeIsErr = false
+			return m, nil
+		}
+		return m, nil
+	}
+
+	switch key {
+	case "esc", "q":
+		m.state = StateHome
+		return m, nil
+	case "up", "k":
+		if m.histView.cursor > 0 {
+			m.histView.cursor--
+		}
+		return m, nil
+	case "down", "j":
+		if m.histView.cursor < len(m.histView.txs)-1 {
+			m.histView.cursor++
+		}
+		return m, nil
+	case "u", "enter":
+		if len(m.histView.txs) == 0 {
+			return m, nil
+		}
+		tx := m.histView.txs[m.histView.cursor]
+		if tx.Status != history.StatusApplied && tx.Status != history.StatusPartial {
+			m.histView.notice = fmt.Sprintf("Transaction %s is already %s.", tx.ID, tx.Status)
+			m.histView.noticeIsErr = true
+			return m, nil
+		}
+		err := executor.ExecuteUndo(tx, m.opts.Store, false)
+		if err != nil {
+			var modErr *executor.UndoModifiedError
+			if errors.As(err, &modErr) {
+				m.histView.confirmModTx = tx
+				m.histView.confirmModCnt = len(modErr.Modified)
+				m.histView.notice = ""
+				return m, nil
+			}
+			m.histView.notice = err.Error()
+			m.histView.noticeIsErr = true
+			return m, nil
+		}
+		m.histView.notice = fmt.Sprintf("✓ Reverted %d file(s) from %s", len(tx.Moves), tx.ID)
+		m.histView.noticeIsErr = false
+		m.refreshHistoryList()
+		return m, nil
+	}
+	return m, nil
+}
+
+func (m *Model) refreshHistoryList() {
+	if m.opts.Store == nil {
+		return
+	}
+	if txs, err := m.opts.Store.List(20); err == nil {
+		m.histView.txs = txs
+		if m.histView.cursor >= len(txs) {
+			m.histView.cursor = max(0, len(txs)-1)
+		}
+	}
+}
+
+func (m Model) viewHistory() string {
+	var b strings.Builder
+	b.WriteString("\n")
+	b.WriteString("  " + m.theme.title.Render("tame · History & Undo") + "\n\n")
+
+	boxW := min(88, max(54, m.width-4))
+	var content strings.Builder
+
+	if len(m.histView.txs) == 0 {
+		content.WriteString(m.theme.dimText.Render("No transactions recorded yet."))
+	} else {
+		for i, tx := range m.histView.txs {
+			prefix := "  "
+			if i == m.histView.cursor {
+				prefix = "▸ "
+			}
+			statusStyle := m.theme.statusOK
+			if tx.Status == history.StatusReverted {
+				statusStyle = m.theme.dimText
+			} else if tx.Status == history.StatusPartial {
+				statusStyle = m.theme.statusWarn
+			}
+			line := fmt.Sprintf("%s%s  %s  %2d moves  %s",
+				prefix,
+				tx.ID,
+				statusStyle.Render(fmt.Sprintf("%-8s", tx.Status)),
+				len(tx.Moves),
+				m.theme.dimText.Render(truncateStr(tx.Root, max(16, boxW-48))),
+			)
+			if i == m.histView.cursor {
+				line = m.theme.cursorRow.Render(line)
+			}
+			content.WriteString(line + "\n")
+		}
+	}
+
+	box := m.theme.activeBorder.Width(boxW).Render(strings.TrimRight(content.String(), "\n"))
+	b.WriteString(lipgloss.NewStyle().MarginLeft(2).Render(box) + "\n")
+
+	if m.histView.confirmModTx != nil {
+		warn := fmt.Sprintf("Warning: %d file(s) were modified after moving. Restore anyway?  [y/enter] yes   [n/esc] cancel", m.histView.confirmModCnt)
+		b.WriteString("\n  " + m.theme.statusWarn.Render(warn) + "\n")
+	} else if m.histView.notice != "" {
+		st := m.theme.statusOK
+		if m.histView.noticeIsErr {
+			st = m.theme.statusErr
+		}
+		b.WriteString("\n  " + st.Render(m.histView.notice) + "\n")
+	}
+
+	b.WriteString("\n  " + m.theme.helpBar.Render("[↑/↓] move   [u/enter] undo selected   [esc] back to menu") + "\n")
+	return b.String()
+}

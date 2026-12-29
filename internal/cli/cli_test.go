@@ -12,6 +12,7 @@ import (
 	"github.com/osykdev/tame/internal/config"
 	"github.com/osykdev/tame/internal/llm"
 	"github.com/osykdev/tame/internal/planner"
+	"github.com/osykdev/tame/internal/tui"
 )
 
 type stubProvider struct {
@@ -165,5 +166,59 @@ func TestConfigInitSetAndShow(t *testing.T) {
 	}
 	if !strings.Contains(stdout.String(), "qwen2.5:7b") {
 		t.Fatalf("expected updated model in config show:\n%s", stdout.String())
+	}
+}
+
+func TestBareTameLaunchesHomeAndFirstRunSetup(t *testing.T) {
+	t.Setenv("TAME_API_KEY", "")
+	t.Setenv("OPENAI_API_KEY", "")
+	t.Setenv("TAME_BASE_URL", "")
+
+	var captured tui.Options
+	deps := Deps{
+		Stdout:     &bytes.Buffer{},
+		Stderr:     &bytes.Buffer{},
+		Stdin:      strings.NewReader(""),
+		ConfigPath: filepath.Join(t.TempDir(), "nonexistent.yaml"),
+		HistoryDir: filepath.Join(t.TempDir(), "history"),
+		Version:    "test",
+		NewProvider: func(_ *config.Config) llm.Provider {
+			return &stubProvider{}
+		},
+		RunTUI: func(opts tui.Options) (tui.Model, error) {
+			captured = opts
+			return tui.Model{}, nil
+		},
+	}
+
+	// Bare `tame` without config -> StartHome + NeedsSetup=true
+	cmd := NewRootCmd(deps)
+	cmd.SetArgs([]string{})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("bare tame failed: %v", err)
+	}
+	if captured.StartMode != tui.StartHome || !captured.NeedsSetup {
+		t.Fatalf("expected StartHome + NeedsSetup=true, got mode=%v needsSetup=%v", captured.StartMode, captured.NeedsSetup)
+	}
+
+	// Bare `tame` with env key configured -> StartHome + NeedsSetup=false
+	t.Setenv("OPENAI_API_KEY", "sk-configured")
+	cmd = NewRootCmd(deps)
+	cmd.SetArgs([]string{})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("bare tame (configured) failed: %v", err)
+	}
+	if captured.StartMode != tui.StartHome || captured.NeedsSetup {
+		t.Fatalf("expected StartHome + NeedsSetup=false, got mode=%v needsSetup=%v", captured.StartMode, captured.NeedsSetup)
+	}
+
+	// Explicit path `tame /tmp` -> StartScan
+	cmd = NewRootCmd(deps)
+	cmd.SetArgs([]string{"/tmp"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("tame /tmp failed: %v", err)
+	}
+	if captured.StartMode != tui.StartScan || captured.TargetPath != "/tmp" {
+		t.Fatalf("expected StartScan for /tmp, got mode=%v target=%s", captured.StartMode, captured.TargetPath)
 	}
 }

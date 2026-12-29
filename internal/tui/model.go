@@ -10,6 +10,7 @@ import (
 	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	"github.com/osykdev/tame/internal/config"
 	"github.com/osykdev/tame/internal/executor"
 	"github.com/osykdev/tame/internal/history"
 	"github.com/osykdev/tame/internal/llm"
@@ -28,6 +29,18 @@ const (
 	StateApplying
 	StateDone
 	StateError
+	StateSetup
+	StateHome
+	StateFolderPicker
+	StateHistory
+)
+
+// StartMode controls which initial screen the TUI opens on.
+type StartMode int
+
+const (
+	StartScan StartMode = iota
+	StartHome
 )
 
 type paneFocus int
@@ -49,6 +62,11 @@ const (
 
 // Options configures a TUI session.
 type Options struct {
+	StartMode     StartMode
+	NeedsSetup    bool
+	ConfigPath    string
+	Config        *config.Config
+	NewProvider   func(cfg *config.Config) llm.Provider
 	TargetPath    string
 	ScanOpts      scanner.Options
 	PlanOpts      planner.Options
@@ -104,6 +122,15 @@ type Model struct {
 	statusMsg        string
 	statusIsErr      bool
 
+	// Launcher / onboarding state
+	cfg              *config.Config
+	launchedFromHome bool
+	homeCursor       int
+	homeNotice       string
+	setup            setupState
+	picker           folderPickerState
+	histView         historyViewState
+
 	// Review pane state
 	focus         paneFocus
 	mode          reviewMode
@@ -120,7 +147,7 @@ type Model struct {
 	planningLabel string
 }
 
-// NewModel initializes a TUI Model starting in StateScanning.
+// NewModel initializes a TUI Model according to opts.StartMode and opts.NeedsSetup.
 func NewModel(opts Options) Model {
 	sp := spinner.New()
 	sp.Spinner = spinner.Dot
@@ -129,8 +156,9 @@ func NewModel(opts Options) Model {
 	ti.CharLimit = 256
 	ti.Width = 52
 
-	return Model{
+	m := Model{
 		opts:          opts,
+		cfg:           opts.Config,
 		theme:         defaultTheme(),
 		state:         StateScanning,
 		width:         110,
@@ -142,6 +170,19 @@ func NewModel(opts Options) Model {
 		collapsed:     make(map[string]bool),
 		planningLabel: "Analyzing filenames and building plan...",
 	}
+
+	if opts.NeedsSetup {
+		resume := ""
+		if opts.StartMode == StartScan {
+			resume = opts.TargetPath
+		}
+		m.enterSetup(false, resume)
+	} else if opts.StartMode == StartHome {
+		m.state = StateHome
+		m.launchedFromHome = true
+	}
+
+	return m
 }
 
 // Run launches the interactive Bubble Tea program on the alt screen.
@@ -158,7 +199,10 @@ func Run(opts Options) (Model, error) {
 }
 
 func (m Model) Init() tea.Cmd {
-	return tea.Batch(m.spinner.Tick, m.scanCmd())
+	if m.state == StateScanning {
+		return tea.Batch(m.spinner.Tick, m.scanCmd())
+	}
+	return nil
 }
 
 func (m Model) scanCmd() tea.Cmd {
@@ -297,12 +341,30 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	}
 
 	switch m.state {
+	case StateSetup:
+		return m.handleSetupKey(msg)
+	case StateHome:
+		return m.handleHomeKey(msg)
+	case StateFolderPicker:
+		return m.handleFolderPickerKey(msg)
+	case StateHistory:
+		return m.handleHistoryKey(msg)
 	case StatePreflight:
 		return m.handlePreflightKey(msg)
 	case StateReview:
 		return m.handleReviewKey(msg)
 	case StateDone, StateError:
+		if key == "b" || (key == "esc" && m.launchedFromHome) {
+			if m.launchedFromHome {
+				m.resetToHome()
+				return m, nil
+			}
+		}
 		if key == "q" || key == "enter" || key == "esc" {
+			if m.launchedFromHome && key == "enter" {
+				m.resetToHome()
+				return m, nil
+			}
 			return m, tea.Quit
 		}
 	case StateScanning, StatePlanning:
@@ -339,7 +401,13 @@ func (m Model) handlePreflightKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	}
 
 	switch msg.String() {
-	case "q", "esc":
+	case "q":
+		return m, tea.Quit
+	case "esc":
+		if m.launchedFromHome {
+			m.resetToHome()
+			return m, nil
+		}
 		return m, tea.Quit
 	case "p":
 		m.editingPreflight = true
@@ -368,7 +436,13 @@ func (m Model) handleReviewKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	}
 
 	switch msg.String() {
-	case "q", "esc":
+	case "q":
+		return m, tea.Quit
+	case "esc":
+		if m.launchedFromHome {
+			m.resetToHome()
+			return m, nil
+		}
 		return m, tea.Quit
 
 	case "tab":
@@ -778,6 +852,14 @@ func (m Model) findOpByFrom(rel string) *planner.Operation {
 // View renders the active TUI screen.
 func (m Model) View() string {
 	switch m.state {
+	case StateSetup:
+		return m.viewSetup()
+	case StateHome:
+		return m.viewHome()
+	case StateFolderPicker:
+		return m.viewFolderPicker()
+	case StateHistory:
+		return m.viewHistory()
 	case StateScanning:
 		return fmt.Sprintf("\n  %s Scanning %s...\n", m.spinner.View(), m.opts.TargetPath)
 	case StatePreflight:
@@ -793,6 +875,17 @@ func (m Model) View() string {
 	default:
 		return ""
 	}
+}
+
+func (m *Model) resetToHome() {
+	m.scan = nil
+	m.plan = nil
+	m.tx = nil
+	m.errMsg = ""
+	m.statusMsg = ""
+	m.statusIsErr = false
+	m.mode = modeNormal
+	m.state = StateHome
 }
 
 func (m Model) viewPreflight() string {
@@ -820,7 +913,11 @@ func (m Model) viewPreflight() string {
 		b.WriteString("  Instruction: " + m.input.View() + "\n")
 		b.WriteString("  " + m.theme.helpBar.Render("[enter] save instruction   [esc] cancel") + "\n")
 	} else {
-		b.WriteString("  " + m.theme.helpBar.Render("[enter] generate plan   [p] edit instruction   [q] quit") + "\n")
+		backHint := "[q] quit"
+		if m.launchedFromHome {
+			backHint = "[esc] back to menu   [q] quit"
+		}
+		b.WriteString("  " + m.theme.helpBar.Render("[enter] generate plan   [p] edit instruction   "+backHint) + "\n")
 	}
 	return b.String()
 }
@@ -1088,9 +1185,13 @@ func (m Model) currentReasonLine() string {
 func (m Model) viewDone() string {
 	var b strings.Builder
 	b.WriteString("\n")
+	exitHint := "[enter/q] exit"
+	if m.launchedFromHome {
+		exitHint = "[enter/esc] back to menu   [q] quit"
+	}
 	if m.tx == nil {
 		b.WriteString("  " + m.theme.statusOK.Render("Done") + " · " + m.statusMsg + "\n\n")
-		b.WriteString("  " + m.theme.helpBar.Render("[enter/q] exit") + "\n")
+		b.WriteString("  " + m.theme.helpBar.Render(exitHint) + "\n")
 		return b.String()
 	}
 
@@ -1103,7 +1204,7 @@ func (m Model) viewDone() string {
 	}
 	box := m.theme.activeBorder.Width(min(74, max(48, m.width-4))).Render(strings.Join(lines, "\n"))
 	b.WriteString(lipgloss.NewStyle().MarginLeft(2).Render(box) + "\n\n")
-	b.WriteString("  " + m.theme.helpBar.Render("[enter/q] exit") + "\n")
+	b.WriteString("  " + m.theme.helpBar.Render(exitHint) + "\n")
 	return b.String()
 }
 
@@ -1113,8 +1214,12 @@ func (m Model) viewError() string {
 	box := m.theme.dimBorder.Width(min(74, max(48, m.width-4))).Render(
 		m.theme.statusErr.Render("Error") + "\n\n" + m.errMsg,
 	)
+	exitHint := "[enter/q] exit"
+	if m.launchedFromHome {
+		exitHint = "[enter/esc] back to menu   [q] quit"
+	}
 	b.WriteString(lipgloss.NewStyle().MarginLeft(2).Render(box) + "\n\n")
-	b.WriteString("  " + m.theme.helpBar.Render("[enter/q] exit") + "\n")
+	b.WriteString("  " + m.theme.helpBar.Render(exitHint) + "\n")
 	return b.String()
 }
 
