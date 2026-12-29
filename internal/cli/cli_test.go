@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,6 +14,7 @@ import (
 	"github.com/osykdev/tame/internal/llm"
 	"github.com/osykdev/tame/internal/planner"
 	"github.com/osykdev/tame/internal/tui"
+	"github.com/osykdev/tame/internal/updater"
 )
 
 type stubProvider struct {
@@ -266,5 +268,65 @@ func TestVersionFlagMatchesSubcommand(t *testing.T) {
 	}
 	if strings.TrimSpace(stdout.String()) != "tame 0.1.0-test" {
 		t.Fatalf("unexpected --version output: %q", stdout.String())
+	}
+}
+
+func TestUpdateCommandCheckAndApply(t *testing.T) {
+	deps, stdout, _ := testDeps(t, nil)
+	deps.Version = "0.1.1"
+	available := true
+	deps.CheckUpdate = func(_ context.Context, cur string, bypass bool) (*updater.CheckResult, error) {
+		if !bypass {
+			t.Errorf("expected --check to bypass cache")
+		}
+		latest := "0.1.1"
+		if available {
+			latest = "0.1.2"
+		}
+		return &updater.CheckResult{
+			CurrentVersion:  cur,
+			LatestVersion:   latest,
+			UpdateAvailable: available,
+		}, nil
+	}
+	deps.PerformUpdate = func(_ context.Context, cur string, force bool, _, _ io.Writer) (*updater.UpdateOutcome, error) {
+		return &updater.UpdateOutcome{
+			PreviousVersion: cur,
+			NewVersion:      "0.1.2",
+			Method:          updater.MethodHomebrew,
+		}, nil
+	}
+
+	// 1. tame update --check (update available)
+	cmd := NewRootCmd(deps)
+	cmd.SetArgs([]string{"update", "--check"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("update --check failed: %v", err)
+	}
+	if !strings.Contains(stdout.String(), "Update 0.1.2 available") {
+		t.Fatalf("unexpected check output: %q", stdout.String())
+	}
+
+	// 2. tame update --check (already up to date)
+	available = false
+	stdout.Reset()
+	cmd = NewRootCmd(deps)
+	cmd.SetArgs([]string{"update", "--check"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("update --check (current) failed: %v", err)
+	}
+	if !strings.Contains(stdout.String(), "is up to date") {
+		t.Fatalf("unexpected up-to-date output: %q", stdout.String())
+	}
+
+	// 3. tame update (performs upgrade)
+	stdout.Reset()
+	cmd = NewRootCmd(deps)
+	cmd.SetArgs([]string{"update"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("update failed: %v", err)
+	}
+	if !strings.Contains(stdout.String(), "Updated tame 0.1.1 → 0.1.2 (homebrew)") {
+		t.Fatalf("unexpected update output: %q", stdout.String())
 	}
 }

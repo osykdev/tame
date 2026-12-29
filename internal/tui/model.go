@@ -16,6 +16,7 @@ import (
 	"github.com/osykdev/tame/internal/llm"
 	"github.com/osykdev/tame/internal/planner"
 	"github.com/osykdev/tame/internal/scanner"
+	"github.com/osykdev/tame/internal/updater"
 )
 
 // State tracks the top-level screen of the TUI state machine.
@@ -64,10 +65,12 @@ const (
 type Options struct {
 	StartMode     StartMode
 	NeedsSetup    bool
+	Version       string
 	ConfigPath    string
 	Config        *config.Config
 	NewProvider   func(cfg *config.Config) llm.Provider
 	ListModels    func(ctx context.Context, providerID, baseURL, apiKey string) ([]llm.ModelInfo, error)
+	CheckUpdate   func(ctx context.Context, bypassCache bool) (*updater.CheckResult, error)
 	TargetPath    string
 	ScanOpts      scanner.Options
 	PlanOpts      planner.Options
@@ -98,6 +101,11 @@ type planElapsedTickMsg struct {
 type applyDoneMsg struct {
 	tx  *history.Transaction
 	err error
+}
+
+type updateCheckMsg struct {
+	res    *updater.CheckResult
+	manual bool
 }
 
 type treeRow struct {
@@ -142,6 +150,8 @@ type Model struct {
 	launchedFromHome bool
 	homeCursor       int
 	homeNotice       string
+	updateInfo       *updater.CheckResult
+	wantUpdate       bool
 	logoFrame        int
 	setup            setupState
 	picker           folderPickerState
@@ -220,10 +230,31 @@ func (m Model) Init() tea.Cmd {
 	switch m.state {
 	case StateScanning:
 		return tea.Batch(m.spinner.Tick, m.scanCmd())
-	case StateHome, StateSetup:
+	case StateHome:
+		if m.opts.CheckUpdate != nil {
+			return tea.Batch(logoTickCmd(), m.checkUpdateCmd(false))
+		}
+		return logoTickCmd()
+	case StateSetup:
 		return logoTickCmd()
 	default:
 		return nil
+	}
+}
+
+func (m Model) checkUpdateCmd(manual bool) tea.Cmd {
+	fn := m.opts.CheckUpdate
+	if fn == nil {
+		return nil
+	}
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		res, err := fn(ctx, manual)
+		if err != nil {
+			return updateCheckMsg{res: nil, manual: manual}
+		}
+		return updateCheckMsg{res: res, manual: manual}
 	}
 }
 
@@ -308,6 +339,25 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case discoveredModelsMsg:
 		return m.handleDiscoveredModels(msg)
+
+	case updateCheckMsg:
+		if msg.res != nil {
+			m.updateInfo = msg.res
+			if msg.manual {
+				if msg.res.UpdateAvailable {
+					m.wantUpdate = true
+					return m, tea.Quit
+				}
+				ver := msg.res.CurrentVersion
+				if ver == "" {
+					ver = m.opts.Version
+				}
+				m.homeNotice = fmt.Sprintf("✓ tame %s is already up to date.", ver)
+			}
+		} else if msg.manual {
+			m.homeNotice = "Could not check for updates right now (offline or unreachable)."
+		}
+		return m, nil
 
 	case logoTickMsg:
 		if m.state == StateHome || m.state == StateSetup {
@@ -714,4 +764,9 @@ func (m Model) State() State {
 // Transaction returns the completed transaction if applied.
 func (m Model) Transaction() *history.Transaction {
 	return m.tx
+}
+
+// WantUpdate reports whether the user pressed U on the home screen to run `tame update`.
+func (m Model) WantUpdate() bool {
+	return m.wantUpdate
 }

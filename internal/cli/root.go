@@ -18,20 +18,23 @@ import (
 	"github.com/osykdev/tame/internal/planner"
 	"github.com/osykdev/tame/internal/scanner"
 	"github.com/osykdev/tame/internal/tui"
+	"github.com/osykdev/tame/internal/updater"
 	"github.com/spf13/cobra"
 	"golang.org/x/text/unicode/norm"
 )
 
 // Deps allows injecting I/O streams, paths, and providers for testing.
 type Deps struct {
-	Stdout      io.Writer
-	Stderr      io.Writer
-	Stdin       io.Reader
-	ConfigPath  string
-	HistoryDir  string
-	Version     string
-	NewProvider func(cfg *config.Config) llm.Provider
-	RunTUI      func(opts tui.Options) (tui.Model, error)
+	Stdout        io.Writer
+	Stderr        io.Writer
+	Stdin         io.Reader
+	ConfigPath    string
+	HistoryDir    string
+	Version       string
+	NewProvider   func(cfg *config.Config) llm.Provider
+	RunTUI        func(opts tui.Options) (tui.Model, error)
+	CheckUpdate   func(ctx context.Context, currentVersion string, bypassCache bool) (*updater.CheckResult, error)
+	PerformUpdate func(ctx context.Context, currentVersion string, force bool, stdout, stderr io.Writer) (*updater.UpdateOutcome, error)
 }
 
 // DefaultDeps returns production runtime dependencies.
@@ -48,6 +51,19 @@ func DefaultDeps(version string) Deps {
 			return llm.NewOpenAICompatClient(cfg.BaseURL, cfg.Model, cfg.APIKey)
 		},
 		RunTUI: tui.Run,
+		CheckUpdate: func(ctx context.Context, currentVersion string, bypassCache bool) (*updater.CheckResult, error) {
+			return updater.CheckForUpdate(ctx, currentVersion, updater.CheckOptions{
+				BypassCache:   bypassCache,
+				ForceDevCheck: bypassCache,
+			})
+		},
+		PerformUpdate: func(ctx context.Context, currentVersion string, force bool, stdout, stderr io.Writer) (*updater.UpdateOutcome, error) {
+			return updater.PerformUpdate(ctx, currentVersion, updater.UpdateOptions{
+				Force:  force,
+				Stdout: stdout,
+				Stderr: stderr,
+			})
+		},
 	}
 }
 
@@ -156,12 +172,22 @@ Before/After changes interactively, applies moves atomically, and guarantees und
 				provider = deps.NewProvider(cfg)
 			}
 
-			_, err = deps.RunTUI(tui.Options{
+			var checkUpdateFn func(ctx context.Context, bypassCache bool) (*updater.CheckResult, error)
+			if deps.CheckUpdate != nil {
+				ver := deps.Version
+				checkUpdateFn = func(ctx context.Context, bypassCache bool) (*updater.CheckResult, error) {
+					return deps.CheckUpdate(ctx, ver, bypassCache)
+				}
+			}
+
+			finalModel, err := deps.RunTUI(tui.Options{
 				StartMode:     startMode,
 				NeedsSetup:    needsSetup,
+				Version:       deps.Version,
 				ConfigPath:    cfgPath,
 				Config:        cfg,
 				NewProvider:   deps.NewProvider,
+				CheckUpdate:   checkUpdateFn,
 				TargetPath:    target,
 				ScanOpts:      scanOpts,
 				PlanOpts:      planOpts,
@@ -170,7 +196,13 @@ Before/After changes interactively, applies moves atomically, and guarantees und
 				EndpointLabel: cfg.DisplayEndpoint(),
 				Store:         store,
 			})
-			return err
+			if err != nil {
+				return err
+			}
+			if finalModel.WantUpdate() {
+				return runUpdateCommand(cmd.Context(), deps, false, false)
+			}
+			return nil
 		},
 	}
 
@@ -194,6 +226,7 @@ Before/After changes interactively, applies moves atomically, and guarantees und
 		newUndoCmd(deps),
 		newHistoryCmd(deps),
 		newConfigCmd(deps),
+		newUpdateCmd(deps),
 		newVersionCmd(deps),
 	)
 
@@ -490,7 +523,7 @@ func newConfigCmd(deps Deps) *cobra.Command {
 			fmt.Fprintf(deps.Stdout, "✓ Created config at %s\n", cfgPath)
 			fmt.Fprintln(deps.Stdout, "\nQuick setup examples:")
 			fmt.Fprintln(deps.Stdout, "  OpenAI : export OPENAI_API_KEY=sk-...")
-			fmt.Fprintln(deps.Stdout, "  Ollama : tame config set base_url http://localhost:11434/v1 && tame config set model qwen2.5:7b")
+			fmt.Fprintln(deps.Stdout, "  Ollama : tame config set base_url http://localhost:11434/v1 && tame config set model qwen3.5:9b")
 			return nil
 		},
 	}
@@ -541,6 +574,69 @@ func newConfigCmd(deps Deps) *cobra.Command {
 
 	cmd.AddCommand(initCmd, showCmd, setCmd)
 	return cmd
+}
+
+func newUpdateCmd(deps Deps) *cobra.Command {
+	var (
+		checkOnly bool
+		force     bool
+	)
+
+	cmd := &cobra.Command{
+		Use:   "update",
+		Short: "Check for updates and upgrade tame to the latest release",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return runUpdateCommand(cmd.Context(), deps, checkOnly, force)
+		},
+	}
+
+	cmd.Flags().BoolVar(&checkOnly, "check", false, "Check if a newer release is available without installing")
+	cmd.Flags().BoolVar(&force, "force", false, "Force reinstall even if already on the latest version or dev build")
+	return cmd
+}
+
+func runUpdateCommand(ctx context.Context, deps Deps, checkOnly bool, force bool) error {
+	if checkOnly {
+		checkFn := deps.CheckUpdate
+		if checkFn == nil {
+			checkFn = func(ctx context.Context, cur string, bypass bool) (*updater.CheckResult, error) {
+				return updater.CheckForUpdate(ctx, cur, updater.CheckOptions{BypassCache: bypass, ForceDevCheck: true})
+			}
+		}
+		res, err := checkFn(ctx, deps.Version, true)
+		if err != nil {
+			return err
+		}
+		if res.UpdateAvailable {
+			fmt.Fprintf(deps.Stdout, "Update %s available (current: %s). Run 'tame update' to upgrade.\n", res.LatestVersion, res.CurrentVersion)
+		} else {
+			fmt.Fprintf(deps.Stdout, "✓ tame %s is up to date (latest: %s).\n", res.CurrentVersion, res.LatestVersion)
+		}
+		return nil
+	}
+
+	performFn := deps.PerformUpdate
+	if performFn == nil {
+		performFn = func(ctx context.Context, cur string, force bool, stdout, stderr io.Writer) (*updater.UpdateOutcome, error) {
+			return updater.PerformUpdate(ctx, cur, updater.UpdateOptions{
+				Force:  force,
+				Stdout: stdout,
+				Stderr: stderr,
+			})
+		}
+	}
+
+	fmt.Fprintf(deps.Stderr, "Checking for tame updates (current: %s)...\n", deps.Version)
+	out, err := performFn(ctx, deps.Version, force, deps.Stdout, deps.Stderr)
+	if err != nil {
+		return err
+	}
+	if out.AlreadyUpToDate {
+		fmt.Fprintf(deps.Stdout, "✓ tame %s is already up to date.\n", out.PreviousVersion)
+		return nil
+	}
+	fmt.Fprintf(deps.Stdout, "✓ Updated tame %s → %s (%s)\n", out.PreviousVersion, out.NewVersion, out.Method)
+	return nil
 }
 
 func newVersionCmd(deps Deps) *cobra.Command {

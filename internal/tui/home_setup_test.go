@@ -15,6 +15,7 @@ import (
 	"github.com/osykdev/tame/internal/llm"
 	"github.com/osykdev/tame/internal/planner"
 	"github.com/osykdev/tame/internal/scanner"
+	"github.com/osykdev/tame/internal/updater"
 )
 
 func TestFirstRunOpenAISetupSavesConfigAndOpensHomeMenu(t *testing.T) {
@@ -319,5 +320,69 @@ func TestHomeFolderPickerAndHistoryUndo(t *testing.T) {
 		if strings.Contains(item.label, "Demo.app") || strings.Contains(item.label, "Proj.xcodeproj") || strings.Contains(item.label, "LinkDir") {
 			t.Errorf("folder browser should exclude bundle/symlink, found %q", item.label)
 		}
+	}
+}
+
+func TestHomeUpdateBannerAndManualHotkey(t *testing.T) {
+	var sawBypassCache bool
+	m := NewModel(Options{
+		StartMode:     StartHome,
+		NeedsSetup:    false,
+		Version:       "0.1.1",
+		ConfigPath:    filepath.Join(t.TempDir(), "config.yaml"),
+		Config:        config.Default(),
+		Provider:      &fakeProvider{},
+		EndpointLabel: "openai/gpt-4o-mini",
+		Store:         history.NewStore(t.TempDir()),
+		CheckUpdate: func(_ context.Context, bypassCache bool) (*updater.CheckResult, error) {
+			sawBypassCache = bypassCache
+			return &updater.CheckResult{
+				CurrentVersion:  "0.1.1",
+				LatestVersion:   "0.1.1",
+				UpdateAvailable: false,
+			}, nil
+		},
+	})
+
+	// 1. Pressing 'u' before an update is known triggers a manual cache-bypassing check.
+	next, cmd := m.Update(keyMsg("u"))
+	m = next.(Model)
+	if cmd == nil {
+		t.Fatal("expected manual checkUpdateCmd when pressing u")
+	}
+	msg := cmd()
+	next, _ = m.Update(msg)
+	m = next.(Model)
+	if !sawBypassCache {
+		t.Fatal("expected manual 'u' update check to bypass cache")
+	}
+	if m.WantUpdate() {
+		t.Fatal("expected WantUpdate=false when already up to date")
+	}
+	if !strings.Contains(m.View(), "already up to date") {
+		t.Fatalf("expected up-to-date notice in home view:\n%s", m.View())
+	}
+
+	// 2. Receiving an available update renders Mole-style banner and 'u' exits with WantUpdate=true.
+	next, _ = m.Update(updateCheckMsg{
+		res: &updater.CheckResult{
+			CurrentVersion:  "0.1.1",
+			LatestVersion:   "0.1.2",
+			UpdateAvailable: true,
+		},
+	})
+	m = next.(Model)
+	homeView := m.View()
+	if !strings.Contains(homeView, "Update 0.1.2 available, run ") || !strings.Contains(homeView, "tame update") {
+		t.Fatalf("expected Mole-style update banner in home view:\n%s", homeView)
+	}
+	if !strings.Contains(homeView, "U Update") {
+		t.Fatalf("expected U Update in home help bar:\n%s", homeView)
+	}
+
+	next, _ = m.Update(keyMsg("u"))
+	m = next.(Model)
+	if !m.WantUpdate() {
+		t.Fatal("expected pressing 'u' with available update to set WantUpdate=true")
 	}
 }

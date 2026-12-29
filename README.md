@@ -16,13 +16,13 @@
 
 ## Why `tame`?
 
-Rule-based organizers work great for *"put every `.png` into `Images/`"*, but break down on messy real-world folders full of invoices, client specs, screenshots, and meeting notes. Meanwhile, most AI file organizers require heavy Python/Node runtimes, read file contents silently, or move files in bulk without fine-grained review.
+Rule-based organizers work great for *"put every `.png` into `Images/`"*, but break down on messy real-world folders full of invoices, client specs, screenshots, and meeting notes. Meanwhile, most LLM-powered file organizers require heavy Python/Node runtimes, read file contents silently, or move files in bulk without fine-grained review.
 
 `tame` treats directory cleanup like `git add -p` + `git commit` + `git revert`:
 
 - **Single static binary (`CGO_ENABLED=0`)**: Instant startup, zero runtime dependencies, macOS & Linux ready.
 - **Metadata-only & cost-transparent**: Shows file count, active model, and estimated tokens before any API call.
-- **BYOK + Local-first**: One OpenAI-compatible HTTP client works with **Ollama**, **OpenAI**, **OpenRouter**, and **Gemini** (with automatic fallback from `json_schema` to `json_object` for local models).
+- **BYOK + Local-first**: One OpenAI-compatible HTTP client works with **OpenAI** (`gpt-6-luna`, `gpt-6.2-sol`), **Google Gemini** (`gemini-3.8-flash`), **Ollama** (`qwen3.5:9b`, `gemma4:12b`), and **OpenRouter** — with live `/models` discovery, automatic fixed-temperature compatibility, and `json_schema` → `json_object` fallback for local models.
 - **3 Distinct Organization Strategies**: Proposes 3 non-overlapping folder structures per run (e.g., *By Topic*, *Numbered*, *By Timeline*) adapted to your files — flip through them instantly with `←`/`→` while keeping `Before` synchronized.
 - **Split-pane Before | After TUI**: Side-by-side preview (with responsive tabbed fallback under 100 columns), `Space` per-file/per-folder staging toggles, **`e` inline destination editing** with live validation, and **`r` natural-language re-planning** that preserves your manual edits.
 - **Transactional JSON journal & `tame undo`**: Every move is flushed incrementally to `~/.local/state/tame/history/<tx-id>.json`. `tame undo` runs all-or-nothing pre-checks, restores files in reverse order, and removes newly created empty folders without ever overwriting existing files.
@@ -51,6 +51,14 @@ cd tame
 CGO_ENABLED=0 go build -o ./bin/tame ./cmd/tame
 ```
 
+### Updating
+`tame` checks GitHub Releases asynchronously (cached for 24 hours) and displays an update banner on the Home screen when a newer version is available. Press `U` on the Home screen or run:
+```bash
+tame update          # auto-detects Homebrew (`brew upgrade`) or performs SHA-256 verified binary self-update
+tame update --check  # check if a newer release is available without installing
+```
+Set `TAME_NO_UPDATE_CHECK=1` to disable automatic background update checks.
+
 ---
 
 ## Quick Start
@@ -74,15 +82,24 @@ tame config init
 **Local Ollama (free, 100% private, no API key required):**
 ```bash
 tame config set base_url http://localhost:11434/v1
-tame config set model qwen2.5:7b
+tame config set model qwen3.5:9b      # or gemma4:12b
 ```
 
-**OpenAI / OpenRouter / Gemini (OpenAI-compatible):**
+**OpenAI / Gemini / OpenRouter (OpenAI-compatible):**
 ```bash
-export OPENAI_API_KEY="sk-..."   # or TAME_API_KEY
-# Optional overrides:
+# OpenAI
+export OPENAI_API_KEY="sk-..."        # or TAME_API_KEY
+tame config set model gpt-6-luna
+
+# Google Gemini (OpenAI-compatible endpoint)
+# export GEMINI_API_KEY="..."
+# tame config set base_url https://generativelanguage.googleapis.com/v1beta/openai
+# tame config set model gemini-3.8-flash
+
+# OpenRouter
+# export OPENROUTER_API_KEY="sk-or-..."
 # tame config set base_url https://openrouter.ai/api/v1
-# tame config set model openai/gpt-4o-mini
+# tame config set model openai/gpt-6-luna
 ```
 
 **Organize a folder directly:**
@@ -113,7 +130,8 @@ tame history         # inspect past transactions
 | `r` | Refine the active strategy with a follow-up prompt (shows token estimate first; preserves manual edits & toggles) |
 | `Tab` | Switch pane focus (or switch Before/After view on narrow `< 100` col terminals) |
 | `Enter` | Apply staged moves from the active strategy atomically |
-| `q` / `Esc` | Quit without touching disk |
+| `q` / `Esc` | Quit without touching disk (or cancel an in-flight LLM request during planning) |
+| `U` *(Home)* | Check for updates and run `tame update` when a new release is available |
 
 ---
 
@@ -160,6 +178,7 @@ tame/
 │   ├── planner/       # Deterministic validator, live editor & refinement merger
 │   ├── executor/      # Atomic mover, pre-flight checks & all-or-nothing undo
 │   ├── history/       # Atomic XDG JSON journal store
+│   ├── updater/       # Cached release check, Homebrew delegation & SHA-256 binary self-update
 │   └── tui/           # Bubble Tea split-pane Before|After UI
 └── demo/              # VHS recording script & demo fixture setup
 ```

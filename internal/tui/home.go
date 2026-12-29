@@ -109,6 +109,17 @@ func (m Model) handleHomeKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "s", "S":
 		m.enterSetup(true, "")
 		return m, logoTickCmd()
+	case "u", "U":
+		if m.updateInfo != nil && m.updateInfo.UpdateAvailable {
+			m.wantUpdate = true
+			return m, tea.Quit
+		}
+		if m.opts.CheckUpdate != nil {
+			m.homeNotice = "Checking for updates…"
+			return m, m.checkUpdateCmd(true)
+		}
+		m.homeNotice = fmt.Sprintf("✓ tame %s is already up to date.", m.opts.Version)
+		return m, nil
 	}
 	return m, nil
 }
@@ -153,6 +164,11 @@ func (m Model) viewHome() string {
 		statusBadge,
 	) + "\n\n")
 
+	if m.updateInfo != nil && m.updateInfo.UpdateAvailable {
+		cmdStyle := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.AdaptiveColor{Light: "#059669", Dark: "#86EFAC"})
+		b.WriteString(fmt.Sprintf("  Update %s available, run %s\n\n", m.updateInfo.LatestVersion, cmdStyle.Render("tame update")))
+	}
+
 	if m.homeNotice != "" {
 		b.WriteString("  " + m.theme.statusOK.Render(m.homeNotice) + "\n\n")
 	}
@@ -176,7 +192,7 @@ func (m Model) viewHome() string {
 		}
 	}
 
-	b.WriteString("\n  " + m.theme.helpBar.Render("↑↓  │  Enter  │  1-5 Select  │  S Settings  │  Q Quit") + "\n")
+	b.WriteString("\n  " + m.theme.helpBar.Render("↑↓  │  Enter  │  1-5 Select  │  S Settings  │  U Update  │  Q Quit") + "\n")
 	return b.String()
 }
 
