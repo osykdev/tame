@@ -235,11 +235,16 @@ func TestTUISplitPaneEditRefineAndApplyFlow(t *testing.T) {
 		t.Fatalf("expected narrow tab toggle indicator, got:\n%s", narrowView)
 	}
 
-	// Apply plan
+	// Apply plan -> enters 1-step confirmation prompt first, then confirms with Enter
+	next, _ = m.Update(keyMsg("enter"))
+	m = next.(Model)
+	if m.mode != modeApplyConfirm || !strings.Contains(m.View(), "Apply 2 move(s) to disk?") {
+		t.Fatalf("expected modeApplyConfirm gate before applying, mode=%v view:\n%s", m.mode, m.View())
+	}
 	next, _ = m.Update(keyMsg("enter"))
 	m = next.(Model)
 	if m.State() != StateApplying {
-		t.Fatalf("expected StateApplying, got %v", m.State())
+		t.Fatalf("expected StateApplying after confirm, got %v", m.State())
 	}
 	aMsg := m.applyCmd()()
 	next, _ = m.Update(aMsg)
@@ -247,8 +252,18 @@ func TestTUISplitPaneEditRefineAndApplyFlow(t *testing.T) {
 	if m.State() != StateDone || m.Transaction() == nil {
 		t.Fatalf("expected StateDone with transaction, got state=%v err=%s", m.State(), m.errMsg)
 	}
-	if !strings.Contains(m.View(), "tame undo "+m.Transaction().ID) {
-		t.Fatalf("expected undo command in Done screen:\n%s", m.View())
+	if !strings.Contains(m.View(), "tame undo "+m.Transaction().ID) || !strings.Contains(m.View(), "[u] undo now") {
+		t.Fatalf("expected undo command and [u] undo now in Done screen:\n%s", m.View())
+	}
+
+	// Pressing 'u' on Done screen immediately reverts the transaction on disk!
+	next, _ = m.Update(keyMsg("u"))
+	m = next.(Model)
+	if !m.doneUndone || !strings.Contains(m.View(), "Reverted 2 file(s)") {
+		t.Fatalf("expected instant undo from Done screen, doneUndone=%v view:\n%s", m.doneUndone, m.View())
+	}
+	if _, err := os.Stat(filepath.Join(root, "invoice.pdf")); err != nil {
+		t.Fatalf("expected invoice.pdf restored to root after instant undo: %v", err)
 	}
 }
 
@@ -694,8 +709,13 @@ func TestSmartRenameHighlightsBadgesAndInlinePathEdit(t *testing.T) {
 		t.Fatalf("expected smart-rename inline edit with preserved extension, got %+v", op)
 	}
 
-	// Apply and verify Done screen reports Renamed files count
+	// Apply (with 1-step confirm) and verify Done screen reports Renamed files count
 	next, _ = m.Update(keyMsg("enter"))
+	m = next.(Model)
+	if m.mode != modeApplyConfirm || !strings.Contains(m.View(), "(1 renamed)") {
+		t.Fatalf("expected modeApplyConfirm with rename count, mode=%v view:\n%s", m.mode, m.View())
+	}
+	next, _ = m.Update(keyMsg("y"))
 	m = next.(Model)
 	next, _ = m.Update(m.applyCmd()())
 	m = next.(Model)
@@ -863,5 +883,183 @@ func TestNestedTreeIndentationIndependentCollapseAndParentActions(t *testing.T) 
 	m = next.(Model)
 	if len(m.afterRows) != 6 {
 		t.Fatalf("expected 'C' to expand all nested folders to 6 rows, got %d", len(m.afterRows))
+	}
+}
+
+func TestReviewSearchRenamedFilterRevertXNumberKeysAndBeforeDest(t *testing.T) {
+	root := t.TempDir()
+	_ = os.WriteFile(filepath.Join(root, "1.pdf"), []byte("보험 보장내용"), 0o644)
+	_ = os.WriteFile(filepath.Join(root, "계약서.pdf"), []byte("계약"), 0o644)
+	_ = os.WriteFile(filepath.Join(root, "회의록.md"), []byte("회의"), 0o644)
+
+	opts := planner.DefaultOptions()
+	opts.SmartRename = true
+	prov := &fakeProvider{
+		resp: &llm.PlanResponse{
+			Options: []llm.PlanOption{
+				{
+					Title:   "Nested Tree",
+					Summary: "Tree",
+					Operations: []planner.RawOperation{
+						{From: "1.pdf", To: "금융/보험/보험보장내역.pdf", Reason: "insurance"},
+						{From: "계약서.pdf", To: "금융/계약/계약서.pdf", Reason: "contract"},
+						{From: "회의록.md", To: "업무/회의록.md", Reason: "meeting"},
+					},
+				},
+				{
+					Title:   "Numbered",
+					Summary: "Num",
+					Operations: []planner.RawOperation{
+						{From: "1.pdf", To: "01_금융/보험보장내역.pdf", Reason: "insurance"},
+						{From: "계약서.pdf", To: "01_금융/계약서.pdf", Reason: "contract"},
+						{From: "회의록.md", To: "02_업무/회의록.md", Reason: "meeting"},
+					},
+				},
+			},
+		},
+	}
+
+	m := NewModel(Options{
+		TargetPath:    root,
+		ScanOpts:      scanner.Options{},
+		PlanOpts:      opts,
+		Provider:      prov,
+		EndpointLabel: "openai/gpt-6-luna",
+		Store:         history.NewStore(t.TempDir()),
+	})
+	next, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
+	m = next.(Model)
+	next, _ = m.Update(m.scanCmd()())
+	m = next.(Model)
+
+	// Preflight must preview sample unreadable filename (1.pdf)
+	if !strings.Contains(m.View(), "Unreadable files") || !strings.Contains(m.View(), "1.pdf") {
+		t.Fatalf("expected unreadable filename sample preview in Preflight:\n%s", m.View())
+	}
+
+	next, _ = m.Update(keyMsg("enter"))
+	m = next.(Model)
+	next, _ = m.Update(m.planCmd("", false)())
+	m = next.(Model)
+
+	// 1. Number key '2' jumps directly to Option 2, '1' returns to Option 1
+	next, _ = m.Update(keyMsg("2"))
+	m = next.(Model)
+	if m.activePlanIdx != 1 || m.plan.Title != "Numbered" {
+		t.Fatalf("expected key '2' to switch to Numbered, got idx=%d title=%s", m.activePlanIdx, m.plan.Title)
+	}
+	next, _ = m.Update(keyMsg("1"))
+	m = next.(Model)
+	if m.activePlanIdx != 0 {
+		t.Fatalf("expected key '1' to switch back to Option 1, got %d", m.activePlanIdx)
+	}
+
+	// 2. Press 'f' -> Renamed-only filter shows only 1.pdf's branch!
+	next, _ = m.Update(keyMsg("f"))
+	m = next.(Model)
+	if !m.renamedOnly || m.filteredMatches != 1 {
+		t.Fatalf("expected renamedOnly with 1 match, renamedOnly=%v matches=%d", m.renamedOnly, m.filteredMatches)
+	}
+	if !strings.Contains(m.View(), "보험보장내역.pdf") || strings.Contains(m.View(), "회의록.md") {
+		// Note: Before pane still shows all current files, check afterRows directly!
+		for _, r := range m.afterRows {
+			if !r.isFolder {
+				op := m.findOp(r.opID)
+				if op.From != "1.pdf" {
+					t.Fatalf("expected only renamed 1.pdf in filtered afterRows, got %+v", op)
+				}
+			}
+		}
+	}
+	// Esc clears filter (stays in StateReview instead of quitting!)
+	next, _ = m.Update(keyMsg("esc"))
+	m = next.(Model)
+	if m.State() != StateReview || m.renamedOnly {
+		t.Fatalf("expected Esc to clear filter and stay in StateReview, state=%v renamedOnly=%v", m.State(), m.renamedOnly)
+	}
+
+	// 3. Live search '/' filters by folder or filename
+	next, _ = m.Update(keyMsg("/"))
+	m = next.(Model)
+	if m.mode != modeSearch {
+		t.Fatalf("expected modeSearch, got %v", m.mode)
+	}
+	m = typeString(m, "회의")
+	if m.filteredMatches != 1 {
+		t.Fatalf("expected 1 search match for '회의', got %d", m.filteredMatches)
+	}
+	next, _ = m.Update(keyMsg("esc"))
+	m = next.(Model)
+	if m.mode != modeNormal || m.searchQuery != "" {
+		t.Fatalf("expected Esc in search to clear query and return to normal, mode=%v q=%q", m.mode, m.searchQuery)
+	}
+
+	// 4. Press 'x' on renamed 1.pdf keeps original name (1.pdf) in same folder, pressing 'x' again restores rename!
+	// Navigate to 1.pdf row: [0]=금융, [1]=계약, [2]=계약서.pdf, [3]=보험, [4]=1.pdf
+	for i, r := range m.afterRows {
+		if !r.isFolder && m.findOp(r.opID).From == "1.pdf" {
+			m.afterCursor = i
+			break
+		}
+	}
+	next, _ = m.Update(keyMsg("x"))
+	m = next.(Model)
+	if op := m.findOpByFrom("1.pdf"); op.To != "금융/보험/1.pdf" {
+		t.Fatalf("expected 'x' to keep original filename in same folder (금융/보험/1.pdf), got %s", op.To)
+	}
+	next, _ = m.Update(keyMsg("x"))
+	m = next.(Model)
+	if op := m.findOpByFrom("1.pdf"); op.To != "금융/보험/보험보장내역.pdf" {
+		t.Fatalf("expected second 'x' to restore renamed filename, got %s", op.To)
+	}
+
+	// 5. Tab to Before pane shows scroll position (1/3) and destination path in detail bar!
+	next, _ = m.Update(keyMsg("tab"))
+	m = next.(Model)
+	m.beforeCursor = 0
+	bView := m.View()
+	if !strings.Contains(bView, "Before (current · 1/3)") || !strings.Contains(bView, "→ 금융/보험/보험보장내역.pdf") {
+		t.Fatalf("expected Before scroll counter and destination detail line:\n%s", bView)
+	}
+}
+
+func TestFolderPickerRecentsAndTabAutocomplete(t *testing.T) {
+	base := t.TempDir()
+	alphaDir := filepath.Join(base, "AlphaProjects")
+	betaDir := filepath.Join(base, "BetaArchive")
+	_ = os.MkdirAll(alphaDir, 0o755)
+	_ = os.MkdirAll(betaDir, 0o755)
+
+	// Record a history transaction in alphaDir so Folder Picker surfaces it under Recent
+	store := history.NewStore(t.TempDir())
+	tx := &history.Transaction{
+		ID:     "20261230-120000-test",
+		Root:   alphaDir,
+		Status: history.StatusApplied,
+	}
+	if err := store.Save(tx); err != nil {
+		t.Fatalf("save tx: %v", err)
+	}
+
+	m := NewModel(Options{
+		StartMode: StartHome,
+		Store:     store,
+	})
+	m.enterFolderPicker()
+	foundRecent := false
+	for _, it := range m.picker.quickItems {
+		if it.isRecent && it.path == alphaDir {
+			foundRecent = true
+			break
+		}
+	}
+	if !foundRecent {
+		t.Fatalf("expected recent folder %s in Folder Picker quickItems: %+v", alphaDir, m.picker.quickItems)
+	}
+
+	// Test Tab path autocompletion
+	comp, matches := completeFolderPath(filepath.Join(base, "Alp"))
+	if comp != alphaDir+"/" || len(matches) != 1 {
+		t.Fatalf("expected unique Tab completion to %s/, got comp=%q matches=%v", alphaDir, comp, matches)
 	}
 }

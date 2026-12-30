@@ -23,20 +23,22 @@ type homeMenuItem struct {
 }
 
 type folderOption struct {
-	label string
-	path  string
-	isDir bool
+	label    string
+	path     string
+	isDir    bool
+	isRecent bool
 }
 
 type folderPickerState struct {
-	browseMode  bool // false = quick shortcuts + enter path; true = directory browser
-	typingPath  bool
-	cursor      int
-	offset      int
-	currentDir  string
-	quickItems  []folderOption
-	browseItems []folderOption
-	errText     string
+	browseMode     bool // false = quick shortcuts + enter path; true = directory browser
+	typingPath     bool
+	cursor         int
+	offset         int
+	currentDir     string
+	quickItems     []folderOption
+	browseItems    []folderOption
+	completionHint string
+	errText        string
 }
 
 type historyViewState struct {
@@ -209,23 +211,60 @@ func (m *Model) enterFolderPicker() {
 
 	home, _ := os.UserHomeDir()
 	cwd, _ := os.Getwd()
+	seenPaths := make(map[string]bool)
 
-	addIfExists := func(label, p string) {
+	addIfExists := func(label, p string, isRecent bool) {
 		if p == "" {
 			return
 		}
-		if fi, err := os.Stat(p); err == nil && fi.IsDir() {
-			m.picker.quickItems = append(m.picker.quickItems, folderOption{label: label, path: p, isDir: true})
+		cleanP := filepath.Clean(p)
+		if seenPaths[cleanP] {
+			return
+		}
+		if fi, err := os.Stat(cleanP); err == nil && fi.IsDir() {
+			seenPaths[cleanP] = true
+			m.picker.quickItems = append(m.picker.quickItems, folderOption{
+				label:    label,
+				path:     cleanP,
+				isDir:    true,
+				isRecent: isRecent,
+			})
 		}
 	}
 
 	if home != "" {
-		addIfExists("~/Downloads", filepath.Join(home, "Downloads"))
-		addIfExists("~/Desktop", filepath.Join(home, "Desktop"))
-		addIfExists("~/Documents", filepath.Join(home, "Documents"))
+		addIfExists("~/Downloads", filepath.Join(home, "Downloads"), false)
+		addIfExists("~/Desktop", filepath.Join(home, "Desktop"), false)
+		addIfExists("~/Documents", filepath.Join(home, "Documents"), false)
 	}
 	if cwd != "" {
-		addIfExists("Current directory", cwd)
+		addIfExists("Current directory", cwd, false)
+	}
+	// Populate up to 3 recent unique directories from transaction history.
+	if m.opts.Store != nil {
+		if txs, err := m.opts.Store.List(20); err == nil {
+			recentAdded := 0
+			for _, tx := range txs {
+				if recentAdded >= 3 {
+					break
+				}
+				if tx.Root == "" {
+					continue
+				}
+				cleanRoot := filepath.Clean(tx.Root)
+				if seenPaths[cleanRoot] {
+					continue
+				}
+				if fi, err := os.Stat(cleanRoot); err == nil && fi.IsDir() {
+					label := filepath.Base(cleanRoot)
+					if home != "" && strings.HasPrefix(cleanRoot, home+string(filepath.Separator)) {
+						label = "~/" + strings.TrimPrefix(cleanRoot, home+string(filepath.Separator))
+					}
+					addIfExists(label, cleanRoot, true)
+					recentAdded++
+				}
+			}
+		}
 	}
 	m.picker.quickItems = append(m.picker.quickItems,
 		folderOption{label: "Browse directories…", path: "__browse__"},
@@ -298,6 +337,85 @@ func expandPath(p string) string {
 	return trimmed
 }
 
+func completeFolderPath(raw string) (completed string, matches []string) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return raw, nil
+	}
+	useTilde := trimmed == "~" || strings.HasPrefix(trimmed, "~/")
+	home, _ := os.UserHomeDir()
+	expanded := expandPath(trimmed)
+
+	var searchDir, prefix string
+	if strings.HasSuffix(expanded, string(filepath.Separator)) {
+		searchDir = expanded
+		prefix = ""
+	} else {
+		searchDir = filepath.Dir(expanded)
+		prefix = filepath.Base(expanded)
+	}
+
+	entries, err := os.ReadDir(searchDir)
+	if err != nil {
+		return raw, nil
+	}
+	showHidden := strings.HasPrefix(prefix, ".")
+	lowPrefix := strings.ToLower(prefix)
+	var names []string
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		name := e.Name()
+		if !showHidden && strings.HasPrefix(name, ".") {
+			continue
+		}
+		if lowPrefix == "" || strings.HasPrefix(strings.ToLower(name), lowPrefix) {
+			names = append(names, name)
+		}
+	}
+	if len(names) == 0 {
+		return raw, nil
+	}
+	sort.Strings(names)
+
+	formatBack := func(absPath string, trailingSlash bool) string {
+		res := absPath
+		if useTilde && home != "" && strings.HasPrefix(absPath, home) {
+			rel := strings.TrimPrefix(absPath, home)
+			if rel == "" {
+				res = "~"
+			} else {
+				res = "~" + rel
+			}
+		}
+		if trailingSlash && !strings.HasSuffix(res, "/") {
+			res += "/"
+		}
+		return res
+	}
+
+	if len(names) == 1 {
+		full := filepath.Join(searchDir, names[0])
+		return formatBack(full, true), names
+	}
+
+	// Longest common prefix among matching directory names.
+	lcp := names[0]
+	for _, n := range names[1:] {
+		i := 0
+		for i < len(lcp) && i < len(n) && strings.EqualFold(lcp[i:i+1], n[i:i+1]) {
+			i++
+		}
+		lcp = lcp[:i]
+	}
+	if len(lcp) > len(prefix) {
+		full := filepath.Join(searchDir, lcp)
+		return formatBack(full, false), names
+	}
+	return raw, names
+}
+
 func (m Model) handleFolderPickerKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	key := msg.String()
 
@@ -306,7 +424,25 @@ func (m Model) handleFolderPickerKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		case "esc":
 			m.picker.typingPath = false
 			m.picker.errText = ""
+			m.picker.completionHint = ""
 			m.input.Blur()
+			return m, nil
+		case "tab":
+			comp, matches := completeFolderPath(m.input.Value())
+			m.input.SetValue(comp)
+			m.input.CursorEnd()
+			m.picker.errText = ""
+			if len(matches) > 1 {
+				preview := matches
+				suffix := ""
+				if len(preview) > 4 {
+					preview = preview[:4]
+					suffix = fmt.Sprintf(" (+%d more)", len(matches)-4)
+				}
+				m.picker.completionHint = "matches: " + strings.Join(preview, "/, ") + "/" + suffix
+			} else {
+				m.picker.completionHint = ""
+			}
 			return m, nil
 		case "enter":
 			target := expandPath(m.input.Value())
@@ -316,6 +452,7 @@ func (m Model) handleFolderPickerKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				return m, nil
 			}
 			m.picker.typingPath = false
+			m.picker.completionHint = ""
 			m.input.Blur()
 			m.opts.TargetPath = target
 			m.launchedFromHome = true
@@ -325,6 +462,7 @@ func (m Model) handleFolderPickerKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			var cmd tea.Cmd
 			m.input, cmd = m.input.Update(msg)
 			m.picker.errText = ""
+			m.picker.completionHint = ""
 			return m, cmd
 		}
 	}
@@ -468,7 +606,10 @@ func (m Model) viewFolderPicker() string {
 	if m.picker.typingPath {
 		content.WriteString(m.theme.paneTitle.Render("Enter folder path") + "\n\n")
 		content.WriteString("Path: " + m.input.View() + "\n")
-		content.WriteString(m.theme.dimText.Render("Supports ~ expansion (e.g. ~/Downloads or /tmp/tame-playground)") + "\n")
+		content.WriteString(m.theme.dimText.Render("Supports ~ expansion and Tab completion (e.g. ~/Dow<Tab>)") + "\n")
+		if m.picker.completionHint != "" {
+			content.WriteString(m.theme.renameBadge.Render(truncateStr(m.picker.completionHint, boxW-6)) + "\n")
+		}
 	} else if m.picker.browseMode {
 		content.WriteString(m.theme.paneTitle.Render(truncateStr(m.picker.currentDir, boxW-6)) + "\n\n")
 		vis := max(8, m.height-12)
@@ -493,7 +634,11 @@ func (m Model) viewFolderPicker() string {
 				label = m.theme.paneTitle.Render(item.label)
 			}
 			if item.isDir {
-				content.WriteString(fmt.Sprintf("%s%s  %s\n", prefix, label, m.theme.dimText.Render(truncateStr(item.path, boxW-26))))
+				tag := ""
+				if item.isRecent {
+					tag = m.theme.renameBadge.Render("[recent]") + " "
+				}
+				content.WriteString(fmt.Sprintf("%s%s%s  %s\n", prefix, tag, label, m.theme.dimText.Render(truncateStr(item.path, max(16, boxW-34)))))
 			} else {
 				content.WriteString(fmt.Sprintf("%s%s\n", prefix, label))
 			}
@@ -508,7 +653,7 @@ func (m Model) viewFolderPicker() string {
 	b.WriteString(lipgloss.NewStyle().MarginLeft(2).Render(box) + "\n\n")
 
 	if m.picker.typingPath {
-		b.WriteString("  " + m.theme.helpBar.Render("[enter] open folder   [esc] back") + "\n")
+		b.WriteString("  " + m.theme.helpBar.Render("[tab] autocomplete   [enter] open folder   [esc] back") + "\n")
 	} else if m.picker.browseMode {
 		b.WriteString("  " + m.theme.helpBar.Render("[↑/↓] move   [enter/→] open   [←] parent   [s] organize this folder   [esc] back") + "\n")
 	} else {

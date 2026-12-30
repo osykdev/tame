@@ -72,7 +72,7 @@ func IsOpaqueFilename(relPath string) bool {
 	return false
 }
 
-// CountOpaqueFiles returns the number of scanned entries with opaque/cryptic filenames.
+// CountOpaqueFiles returns the number of scanned entries with opaque/unreadable filenames.
 func CountOpaqueFiles(scan *scanner.ScanResult) int {
 	if scan == nil {
 		return 0
@@ -84,6 +84,41 @@ func CountOpaqueFiles(scan *scanner.ScanResult) int {
 		}
 	}
 	return n
+}
+
+// SampleOpaqueFilenames returns up to limit representative unreadable filenames for Preflight preview,
+// prioritizing documents/archives (PDF/HWP/Office/text/ZIP) over raw camera image bursts.
+func SampleOpaqueFilenames(scan *scanner.ScanResult, limit int) []string {
+	if scan == nil || limit <= 0 {
+		return nil
+	}
+	var docs, others []string
+	for _, e := range scan.Entries {
+		if !IsOpaqueFilename(e.RelPath) {
+			continue
+		}
+		name := norm.NFC.String(path.Base(e.RelPath))
+		switch strings.ToLower(e.Ext) {
+		case ".jpg", ".jpeg", ".png", ".gif", ".webp", ".heic", ".bmp":
+			others = append(others, name)
+		default:
+			docs = append(docs, name)
+		}
+	}
+	out := make([]string, 0, limit)
+	for _, d := range docs {
+		if len(out) >= limit {
+			break
+		}
+		out = append(out, d)
+	}
+	for _, o := range others {
+		if len(out) >= limit {
+			break
+		}
+		out = append(out, o)
+	}
+	return out
 }
 
 // ShouldPeek reports whether Deep Peek should locally inspect entry's header/snippet.

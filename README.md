@@ -123,17 +123,21 @@ tame history         # inspect past transactions
 
 | Key | Action |
 |---|---|
-| `←/→` or `h/l` | Switch between the 3 proposed organization strategies (`1/3`, `2/3`, `3/3`) |
-| `↑/↓` or `j/k` | Move cursor (Before & After panes stay synchronized across all 3 strategies) |
+| `←/→`, `h/l`, or `1/2/3` | Switch between the 3 proposed organization strategies (`1/3`, `2/3`, `3/3`) |
+| `↑/↓` or `j/k` | Move cursor (Before & After panes stay synchronized; nested folders render as an indented tree) |
 | `PgUp/PgDn` or `Ctrl+U/D` | Jump-scroll long file, model, or folder lists (`Home`/`End` for top/bottom) |
-| `Space` | Stage/unstage a file or an entire destination folder |
-| `c` / `C` | Collapse or expand the focused folder (`c`) or all folders at once (`C`) |
+| `/` | Live search/filter by original filename, renamed filename, or folder (`Esc` to clear) |
+| `f` | Toggle **renamed-only** filter to quickly inspect smart-renamed files (`Esc` to clear) |
+| `x` | Keep original filename on a smart-renamed file while preserving its target folder (press again to restore) |
+| `Space` | Stage/unstage a file, folder, or entire nested folder subtree |
+| `c` / `C` | Collapse or expand the focused parent/child folder (`c`) or all folders at once (`C`) |
 | `a` | Toggle all valid moves |
-| `e` | Edit destination folder inline (or full path for smart-renamed files, or batch-rename a folder group) with live validation |
+| `e` | Edit destination folder inline (or full path for smart-renamed files, or batch-rename a folder/subtree) with live validation |
 | `r` | Refine the active strategy with a follow-up prompt (shows token estimate first; preserves manual edits & toggles) |
-| `Tab` | Switch pane focus (or switch Before/After view on narrow `< 100` col terminals) |
-| `Enter` | Apply staged moves from the active strategy atomically |
-| `q` / `Esc` | Quit without touching disk (or cancel an in-flight LLM request during planning) |
+| `Tab` | Switch pane focus (or autocomplete custom folder paths in the Folder Picker) |
+| `Enter` | Open 1-step apply confirmation (`Enter`/`y` applies staged moves atomically; `Esc`/`n` cancels) |
+| `u` *(Done)* | Immediately undo the transaction you just applied |
+| `q` / `Esc` | Clear active filter, return to menu, cancel an in-flight LLM request, or quit without touching disk |
 | `U` *(Home)* | Check for updates and run `tame update` when a new release is available |
 
 ---

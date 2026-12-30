@@ -61,6 +61,8 @@ const (
 	modeEditFolder
 	modeReplanInput
 	modeReplanConfirm
+	modeSearch
+	modeApplyConfirm
 )
 
 // Options configures a TUI session.
@@ -141,12 +143,14 @@ type Model struct {
 
 	scan             *scanner.ScanResult
 	opaqueCount      int
+	opaqueSamples    []string
 	deepPeek         bool
 	deepHints        map[string]string
 	plans            []*planner.Plan
 	activePlanIdx    int
 	plan             *planner.Plan
 	tx               *history.Transaction
+	doneUndone       bool
 	estimatedTokens  int
 	refineEstTokens  int
 	pendingRefineStr string
@@ -182,6 +186,10 @@ type Model struct {
 	mode            reviewMode
 	collapsedByPlan map[int]map[string]bool
 	collapsed       map[string]bool
+	savedRenameBase map[string]string // op.ID -> previous renamed basename for reversible [x] toggle
+	searchQuery     string
+	renamedOnly     bool
+	filteredMatches int
 	opByID          map[string]*planner.Operation
 	opByFrom        map[string]*planner.Operation
 	folderCounts    map[string]int
@@ -197,6 +205,8 @@ type Model struct {
 	editLiveErr     string
 	editLiveDest    string
 	planningLabel   string
+	applyConfirmCnt int
+	applyConfirmRen int
 }
 
 // NewModel initializes a TUI Model according to opts.StartMode and opts.NeedsSetup.
@@ -222,6 +232,7 @@ func NewModel(opts Options) Model {
 		deepPeek:        opts.DeepPeek,
 		collapsedByPlan: make(map[int]map[string]bool),
 		collapsed:       make(map[string]bool),
+		savedRenameBase: make(map[string]string),
 		planningLabel:   "Analyzing filenames and building 3 organization strategies...",
 	}
 
@@ -539,6 +550,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.opaqueCount = peek.CountOpaqueFiles(m.scan)
+		m.opaqueSamples = peek.SampleOpaqueFilenames(m.scan, 3)
 		m.deepHints = nil
 		m.refreshPreflightEstimate()
 		m.state = StatePreflight
@@ -610,6 +622,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.collapsedByPlan[i] = cm
 			}
 			m.collapsed = m.collapsedByPlan[0]
+			m.savedRenameBase = make(map[string]string)
+			m.searchQuery = ""
+			m.renamedOnly = false
 			m.statusMsg = ""
 			m.statusIsErr = false
 		}
@@ -632,6 +647,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case applyDoneMsg:
 		m.tx = msg.tx
+		m.doneUndone = false
+		m.statusMsg = ""
+		m.statusIsErr = false
 		if msg.err != nil {
 			m.state = StateError
 			if msg.tx != nil && len(msg.tx.Moves) > 0 {
@@ -674,7 +692,32 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m.handlePreflightKey(msg)
 	case StateReview:
 		return m.handleReviewKey(msg)
-	case StateDone, StateError:
+	case StateDone:
+		if key == "u" && m.tx != nil && !m.doneUndone && m.opts.Store != nil {
+			if err := executor.ExecuteUndo(m.tx, m.opts.Store, false); err != nil {
+				m.statusMsg = fmt.Sprintf("Undo failed: %v", err)
+				m.statusIsErr = true
+			} else {
+				m.doneUndone = true
+				m.statusMsg = fmt.Sprintf("✓ Reverted %d file(s) from transaction %s", len(m.tx.Moves), m.tx.ID)
+				m.statusIsErr = false
+			}
+			return m, nil
+		}
+		if key == "b" || (key == "esc" && m.launchedFromHome) {
+			if m.launchedFromHome {
+				m.resetToHome()
+				return m, m.startLogoTick()
+			}
+		}
+		if key == "q" || key == "enter" || key == "esc" {
+			if m.launchedFromHome && key == "enter" {
+				m.resetToHome()
+				return m, m.startLogoTick()
+			}
+			return m, tea.Quit
+		}
+	case StateError:
 		if key == "b" || (key == "esc" && m.launchedFromHome) {
 			if m.launchedFromHome {
 				m.resetToHome()
@@ -821,15 +864,21 @@ func (m *Model) resetToHome() {
 	m.planProgressCh = nil
 	m.scan = nil
 	m.opaqueCount = 0
+	m.opaqueSamples = nil
 	m.deepHints = nil
 	m.plans = nil
 	m.activePlanIdx = 0
 	m.plan = nil
 	m.tx = nil
+	m.doneUndone = false
 	m.opts.Prompt = ""
 	m.editingPreflight = false
 	m.collapsedByPlan = make(map[int]map[string]bool)
 	m.collapsed = make(map[string]bool)
+	m.savedRenameBase = make(map[string]string)
+	m.searchQuery = ""
+	m.renamedOnly = false
+	m.filteredMatches = 0
 	m.opByID = nil
 	m.opByFrom = nil
 	m.folderCounts = nil
@@ -878,8 +927,16 @@ func (m Model) viewPreflight() string {
 		fmt.Sprintf("Provider / Model : %s", m.opts.EndpointLabel),
 		fmt.Sprintf("Privacy / Peek   : %s", privacyLine),
 		fmt.Sprintf("Smart rename     : %s", renameLine),
-		fmt.Sprintf("Estimated tokens : ~%d tokens", m.estimatedTokens),
 	}
+	if len(m.opaqueSamples) > 0 {
+		sampleText := strings.Join(m.opaqueSamples, ", ")
+		if rem := m.opaqueCount - len(m.opaqueSamples); rem > 0 {
+			sampleText += fmt.Sprintf(" (+%d more)", rem)
+		}
+		boxInner := min(84, max(56, m.width-4)) - 4
+		lines = append(lines, "Unreadable files : "+m.theme.dimText.Render(truncateStr(sampleText, max(20, boxInner-19))))
+	}
+	lines = append(lines, fmt.Sprintf("Estimated tokens : ~%d tokens", m.estimatedTokens))
 	if m.opts.Prompt != "" {
 		lines = append(lines, fmt.Sprintf("Instruction      : %q", m.opts.Prompt))
 	} else {
@@ -915,6 +972,18 @@ func (m Model) viewDone() string {
 		return b.String()
 	}
 
+	if m.doneUndone {
+		lines := []string{
+			m.theme.statusOK.Render(fmt.Sprintf("✓ Reverted %d file(s)", len(m.tx.Moves))),
+			fmt.Sprintf("Transaction ID      : %s (reverted)", m.tx.ID),
+			m.theme.dimText.Render("All files have been restored to their original paths."),
+		}
+		box := m.theme.activeBorder.Width(min(74, max(48, m.width-4))).Render(strings.Join(lines, "\n"))
+		b.WriteString(lipgloss.NewStyle().MarginLeft(2).Render(box) + "\n\n")
+		b.WriteString("  " + m.theme.helpBar.Render(exitHint) + "\n")
+		return b.String()
+	}
+
 	renamedCnt := 0
 	for _, mv := range m.tx.Moves {
 		if displayNFC(path.Base(mv.From)) != displayNFC(path.Base(mv.To)) {
@@ -935,8 +1004,19 @@ func (m Model) viewDone() string {
 		m.theme.paneTitle.Render("Undo anytime: ")+fmt.Sprintf("tame undo %s", m.tx.ID),
 	)
 	box := m.theme.activeBorder.Width(min(74, max(48, m.width-4))).Render(strings.Join(lines, "\n"))
-	b.WriteString(lipgloss.NewStyle().MarginLeft(2).Render(box) + "\n\n")
-	b.WriteString("  " + m.theme.helpBar.Render(exitHint) + "\n")
+	b.WriteString(lipgloss.NewStyle().MarginLeft(2).Render(box) + "\n")
+	if m.statusMsg != "" {
+		st := m.theme.statusOK
+		if m.statusIsErr {
+			st = m.theme.statusErr
+		}
+		b.WriteString("\n  " + st.Render(m.statusMsg) + "\n")
+	}
+	undoHint := ""
+	if m.opts.Store != nil {
+		undoHint = "[u] undo now   "
+	}
+	b.WriteString("\n  " + m.theme.helpBar.Render(undoHint+exitHint) + "\n")
 	return b.String()
 }
 

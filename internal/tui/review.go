@@ -25,12 +25,24 @@ func (m Model) handleReviewKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m.handleReplanInputKey(msg)
 	case modeReplanConfirm:
 		return m.handleReplanConfirmKey(msg)
+	case modeSearch:
+		return m.handleSearchKey(msg)
+	case modeApplyConfirm:
+		return m.handleApplyConfirmKey(msg)
 	}
 
 	switch msg.String() {
 	case "q":
 		return m, tea.Quit
 	case "esc":
+		if m.searchQuery != "" || m.renamedOnly {
+			m.searchQuery = ""
+			m.renamedOnly = false
+			m.statusMsg = ""
+			m.rebuildAfterRows()
+			m.adjustScroll()
+			return m, nil
+		}
 		if m.launchedFromHome {
 			m.resetToHome()
 			return m, m.startLogoTick()
@@ -144,6 +156,95 @@ func (m Model) handleReviewKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if len(m.plans) > 1 {
 			nextIdx := (m.activePlanIdx + 1) % len(m.plans)
 			m.switchPlan(nextIdx)
+		}
+		return m, nil
+
+	case "1", "2", "3":
+		idx := int(msg.String()[0] - '1')
+		if idx >= 0 && idx < len(m.plans) && idx != m.activePlanIdx {
+			m.switchPlan(idx)
+		}
+		return m, nil
+
+	case "/":
+		m.mode = modeSearch
+		m.focus = paneAfter
+		m.input.EchoMode = textinput.EchoNormal
+		m.input.Placeholder = "filter by filename or folder (esc to clear)"
+		m.input.SetValue(m.searchQuery)
+		m.input.Focus()
+		return m, textinput.Blink
+
+	case "f":
+		if !m.renamedOnly && m.plan.RenamedCount() == 0 {
+			// Check if any renamed op exists (even unselected)
+			anyRen := false
+			for _, op := range m.plan.Operations {
+				if planner.IsRenamed(op) {
+					anyRen = true
+					break
+				}
+			}
+			if !anyRen {
+				m.statusMsg = "No renamed files in this strategy."
+				m.statusIsErr = false
+				return m, nil
+			}
+		}
+		m.renamedOnly = !m.renamedOnly
+		m.focus = paneAfter
+		m.afterCursor = 0
+		m.afterOffset = 0
+		m.statusMsg = ""
+		m.rebuildAfterRows()
+		m.syncBeforeFromAfter()
+		m.adjustScroll()
+		return m, nil
+
+	case "x":
+		var op *planner.Operation
+		if m.focus == paneBefore && m.scan != nil && m.beforeCursor < len(m.scan.Entries) {
+			op = m.findOpByFrom(m.scan.Entries[m.beforeCursor].RelPath)
+		} else if len(m.afterRows) > 0 && m.afterCursor < len(m.afterRows) {
+			row := m.afterRows[m.afterCursor]
+			if !row.isFolder {
+				op = m.findOp(row.opID)
+			}
+		}
+		if op == nil || !planner.AllowFileRename(op.From, m.opts.PlanOpts) {
+			return m, nil
+		}
+		if m.savedRenameBase == nil {
+			m.savedRenameBase = make(map[string]string)
+		}
+		dir := planner.DestDir(op.To)
+		origBase := path.Base(op.From)
+		if planner.IsRenamed(*op) {
+			m.savedRenameBase[op.ID] = path.Base(op.To)
+			newDest := origBase
+			if dir != "." {
+				newDest = path.Join(dir, origBase)
+			}
+			if err := planner.EditDestination(m.plan, m.scan, op.ID, newDest, m.opts.PlanOpts); err == nil {
+				m.rebuildAfterRows()
+				m.selectOpRow(op.ID)
+				m.adjustScroll()
+				m.statusMsg = fmt.Sprintf("Kept original filename %s (press x again to restore rename).", displayNFC(origBase))
+				m.statusIsErr = false
+			}
+		} else if prevBase, ok := m.savedRenameBase[op.ID]; ok && prevBase != "" {
+			newDest := prevBase
+			if dir != "." {
+				newDest = path.Join(dir, prevBase)
+			}
+			if err := planner.EditDestination(m.plan, m.scan, op.ID, newDest, m.opts.PlanOpts); err == nil {
+				delete(m.savedRenameBase, op.ID)
+				m.rebuildAfterRows()
+				m.selectOpRow(op.ID)
+				m.adjustScroll()
+				m.statusMsg = fmt.Sprintf("Restored renamed filename %s.", displayNFC(prevBase))
+				m.statusIsErr = false
+			}
 		}
 		return m, nil
 
@@ -305,9 +406,66 @@ func (m Model) handleReviewKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.statusIsErr = true
 			return m, nil
 		}
-		return m, m.startApplying(stagedValid)
+		m.applyConfirmCnt = stagedValid
+		m.applyConfirmRen = m.plan.RenamedCount()
+		m.mode = modeApplyConfirm
+		m.statusMsg = ""
+		m.statusIsErr = false
+		return m, nil
 	}
 
+	return m, nil
+}
+
+func (m Model) handleSearchKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	switch msg.String() {
+	case "esc":
+		m.mode = modeNormal
+		m.searchQuery = ""
+		m.input.Blur()
+		m.rebuildAfterRows()
+		m.adjustScroll()
+		return m, nil
+	case "enter":
+		m.mode = modeNormal
+		m.input.Blur()
+		return m, nil
+	case "up":
+		if m.afterCursor > 0 {
+			m.afterCursor--
+			m.syncBeforeFromAfter()
+			m.adjustScroll()
+		}
+		return m, nil
+	case "down":
+		if m.afterCursor < len(m.afterRows)-1 {
+			m.afterCursor++
+			m.syncBeforeFromAfter()
+			m.adjustScroll()
+		}
+		return m, nil
+	default:
+		var cmd tea.Cmd
+		m.input, cmd = m.input.Update(msg)
+		m.searchQuery = m.input.Value()
+		m.afterCursor = 0
+		m.afterOffset = 0
+		m.rebuildAfterRows()
+		m.syncBeforeFromAfter()
+		m.adjustScroll()
+		return m, cmd
+	}
+}
+
+func (m Model) handleApplyConfirmKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	switch msg.String() {
+	case "esc", "n":
+		m.mode = modeNormal
+		return m, nil
+	case "enter", "y":
+		m.mode = modeNormal
+		return m, m.startApplying(m.applyConfirmCnt)
+	}
 	return m, nil
 }
 
@@ -547,16 +705,55 @@ type afterTreeNode struct {
 	ops      []*planner.Operation
 }
 
+func (m Model) isFilterActive() bool {
+	return m.renamedOnly || strings.TrimSpace(m.searchQuery) != ""
+}
+
+func (m Model) matchesFilter(op *planner.Operation) bool {
+	if op == nil {
+		return false
+	}
+	if m.renamedOnly && !planner.IsRenamed(*op) {
+		return false
+	}
+	q := strings.ToLower(strings.TrimSpace(m.searchQuery))
+	if q != "" {
+		fromLow := strings.ToLower(displayNFC(op.From))
+		toLow := strings.ToLower(displayNFC(op.To))
+		if !strings.Contains(fromLow, q) && !strings.Contains(toLow, q) {
+			return false
+		}
+	}
+	return true
+}
+
 func (m *Model) rebuildAfterRows() {
 	m.rebuildOpIndexes()
 	groups := planner.GroupByDestDir(m.plan)
+	filtering := m.isFilterActive()
+	m.filteredMatches = 0
 
 	rootChildren := make(map[string]*afterTreeNode)
 	var dotOps []*planner.Operation
 
 	for _, g := range groups {
+		var ops []*planner.Operation
+		if filtering {
+			for _, op := range g.Operations {
+				if m.matchesFilter(op) {
+					ops = append(ops, op)
+					m.filteredMatches++
+				}
+			}
+			if len(ops) == 0 {
+				continue
+			}
+		} else {
+			ops = g.Operations
+		}
+
 		if g.Dir == "." {
-			dotOps = append(dotOps, g.Operations...)
+			dotOps = append(dotOps, ops...)
 			continue
 		}
 		parts := strings.Split(g.Dir, "/")
@@ -585,14 +782,14 @@ func (m *Model) rebuildAfterRows() {
 			currMap = node.children
 		}
 		if leaf != nil {
-			leaf.ops = append(leaf.ops, g.Operations...)
+			leaf.ops = append(leaf.ops, ops...)
 		}
 	}
 
 	rows := make([]treeRow, 0, len(m.plan.Operations)+len(groups)*2)
 	if len(dotOps) > 0 {
 		rows = append(rows, treeRow{isFolder: true, dir: ".", label: ".", depth: 0})
-		if !m.collapsed["."] {
+		if filtering || !m.collapsed["."] {
 			for _, op := range dotOps {
 				rows = append(rows, treeRow{isFolder: false, dir: ".", depth: 1, opID: op.ID})
 			}
@@ -614,7 +811,7 @@ func (m *Model) rebuildAfterRows() {
 				label:    node.name,
 				depth:    depth,
 			})
-			if !m.collapsed[node.dir] {
+			if filtering || !m.collapsed[node.dir] {
 				walk(node.children, depth+1)
 				for _, op := range node.ops {
 					rows = append(rows, treeRow{
@@ -705,6 +902,7 @@ func (m *Model) switchPlan(idx int) {
 		m.collapsedByPlan[idx] = make(map[string]bool)
 	}
 	m.collapsed = m.collapsedByPlan[idx]
+	m.savedRenameBase = make(map[string]string)
 	m.statusMsg = ""
 	m.statusIsErr = false
 	m.afterOffset = 0
@@ -882,6 +1080,21 @@ func (m Model) viewReview() string {
 	case modeReplanConfirm:
 		msg := fmt.Sprintf("Send refinement %q (~%d tokens; manual edits preserved)?  [enter] send   [esc] cancel", m.pendingRefineStr, m.refineEstTokens)
 		b.WriteString(lipgloss.NewStyle().MarginLeft(2).Render(m.theme.inputBox.Width(max(44, m.width-6)).Render(m.theme.statusWarn.Render(msg))) + "\n")
+
+	case modeSearch:
+		eb := m.theme.paneTitle.Render("Search") + ": " + m.input.View()
+		if m.isFilterActive() {
+			eb += "  " + m.theme.dimText.Render(fmt.Sprintf("(%d match(es))", m.filteredMatches))
+		}
+		b.WriteString(lipgloss.NewStyle().MarginLeft(2).Render(m.theme.inputBox.Width(max(44, m.width-6)).Render(eb)) + "\n")
+
+	case modeApplyConfirm:
+		renNote := ""
+		if m.applyConfirmRen > 0 {
+			renNote = fmt.Sprintf(" (%d renamed)", m.applyConfirmRen)
+		}
+		msg := fmt.Sprintf("Apply %d move(s)%s to disk?  [enter/y] apply   [esc/n] cancel", m.applyConfirmCnt, renNote)
+		b.WriteString(lipgloss.NewStyle().MarginLeft(2).Render(m.theme.inputBox.Width(max(44, m.width-6)).Render(m.theme.statusWarn.Render(msg))) + "\n")
 	}
 
 	if m.statusMsg != "" {
@@ -890,6 +1103,16 @@ func (m Model) viewReview() string {
 			st = m.theme.statusErr
 		}
 		b.WriteString("  " + st.Render(truncateStr(m.statusMsg, max(30, m.width-4))) + "\n")
+	} else if m.isFilterActive() && m.mode == modeNormal {
+		var parts []string
+		if m.renamedOnly {
+			parts = append(parts, "renamed only")
+		}
+		if q := strings.TrimSpace(m.searchQuery); q != "" {
+			parts = append(parts, fmt.Sprintf("%q", q))
+		}
+		filterNote := fmt.Sprintf("filter [%s]: %d match(es)  —  [/] search  [f] renamed  [esc] clear", strings.Join(parts, " · "), m.filteredMatches)
+		b.WriteString("  " + m.theme.renameBadge.Render(truncateStr(filterNote, max(30, m.width-4))) + "\n")
 	} else if len(m.plan.Warnings) > 0 {
 		b.WriteString("  " + m.theme.statusWarn.Render("⚠ "+truncateStr(m.plan.Warnings[0], max(30, m.width-6))) + "\n")
 	}
@@ -898,9 +1121,9 @@ func (m Model) viewReview() string {
 	if m.launchedFromHome {
 		exitHint = "[esc] menu  [q] quit"
 	}
-	help := "[↑/↓] move  [space] toggle  [e] edit  [r] re-plan  [c/C] fold  [a] all  [tab] pane  [enter] apply  " + exitHint
+	help := "[↑/↓] move  [space] toggle  [e] edit  [/] find  [f] renamed  [c/C] fold  [r] re-plan  [enter] apply  " + exitHint
 	if len(m.plans) > 1 {
-		full := fmt.Sprintf("[←/→] plan (%d/%d)  [↑/↓] move  [space] toggle  [e] edit  [r] re-plan  [c/C] fold  [tab] pane  [enter] apply  %s", m.activePlanIdx+1, len(m.plans), exitHint)
+		full := fmt.Sprintf("[←/→ 1-3] plan  [↑/↓] move  [space] toggle  [/] find  [f] renamed  [e] edit  [c/C] fold  [enter] apply  %s", exitHint)
 		if lipgloss.Width(full) <= max(30, m.width-4) {
 			help = full
 		} else {
@@ -908,11 +1131,16 @@ func (m Model) viewReview() string {
 			if m.launchedFromHome {
 				compactExit = "[esc] menu [q] quit"
 			}
-			help = fmt.Sprintf("[←/→] plan (%d/%d) [↑/↓] move [space] toggle [e] edit [r] re-plan [c/C] fold [tab] pane [enter] apply %s", m.activePlanIdx+1, len(m.plans), compactExit)
+			help = fmt.Sprintf("[1-3/←→] plan [↑/↓] move [space] toggle [/] find [f] renamed [e] edit [c/C] fold [enter] apply %s", compactExit)
 		}
 	}
-	if m.mode == modeEditFile || m.mode == modeEditFolder || m.mode == modeReplanInput {
+	switch m.mode {
+	case modeEditFile, modeEditFolder, modeReplanInput:
 		help = "[enter] confirm  [esc] cancel"
+	case modeSearch:
+		help = "[type] filter live  [↑/↓] move  [enter] keep filter  [esc] clear"
+	case modeApplyConfirm:
+		help = "[enter/y] apply staged moves  [esc/n] cancel"
 	}
 	b.WriteString("  " + m.theme.helpBar.Render(truncateStr(help, max(30, m.width-4))) + "\n")
 	return b.String()
@@ -924,7 +1152,11 @@ func (m Model) renderBeforePane(innerW int, vis int) string {
 	if m.focus == paneBefore {
 		titleStyle = m.theme.paneTitle
 	}
-	lines = append(lines, titleStyle.Render(truncateStr(fmt.Sprintf("Before (current · %d)", len(m.scan.Entries)), innerW)))
+	beforeHeader := fmt.Sprintf("Before (current · %d)", len(m.scan.Entries))
+	if len(m.scan.Entries) > 0 {
+		beforeHeader = fmt.Sprintf("Before (current · %d/%d)", m.beforeCursor+1, len(m.scan.Entries))
+	}
+	lines = append(lines, titleStyle.Render(truncateStr(beforeHeader, innerW)))
 
 	start := m.beforeOffset
 	end := min(len(m.scan.Entries), start+vis)
@@ -1041,7 +1273,11 @@ func (m Model) renderAfterPane(innerW int, vis int) string {
 	lines = append(lines, m.renderAfterHeader(innerW))
 
 	if len(m.afterRows) == 0 {
-		lines = append(lines, m.theme.dimText.Render("  (no proposed changes)"))
+		emptyMsg := "  (no proposed changes)"
+		if m.isFilterActive() {
+			emptyMsg = "  (no matching files — press Esc to clear filter)"
+		}
+		lines = append(lines, m.theme.dimText.Render(emptyMsg))
 		for len(lines) < vis+1 {
 			lines = append(lines, "")
 		}
@@ -1065,7 +1301,7 @@ func (m Model) renderAfterPane(innerW int, vis int) string {
 		indent := strings.Repeat("  ", row.depth)
 		if row.isFolder {
 			caret := "▾"
-			if m.collapsed[row.dir] {
+			if !m.isFilterActive() && m.collapsed[row.dir] {
 				caret = "▸"
 			}
 			segName := row.label
@@ -1262,7 +1498,11 @@ func (m Model) currentDetailLine() string {
 	if m.focus == paneBefore && m.scan != nil && m.beforeCursor < len(m.scan.Entries) {
 		rel := m.scan.Entries[m.beforeCursor].RelPath
 		if op := m.findOpByFrom(rel); op != nil {
-			return formatOpDetail(op)
+			dest := displayNFC(op.To)
+			if op.Status == planner.StatusNoOp {
+				return fmt.Sprintf("→ (unchanged)  ·  %s", formatOpDetail(op))
+			}
+			return fmt.Sprintf("→ %s  ·  %s", dest, formatOpDetail(op))
 		}
 		return "file: " + displayNFC(rel)
 	}
@@ -1288,7 +1528,15 @@ func (m Model) currentDetailLine() string {
 		return fmt.Sprintf("folder [%s]: %d files (%d staged)  —  [c] %s  [e] rename folder", label, total, staged, action)
 	}
 	if op := m.findOp(row.opID); op != nil {
-		return formatOpDetail(op)
+		detail := formatOpDetail(op)
+		if planner.AllowFileRename(op.From, m.opts.PlanOpts) {
+			if planner.IsRenamed(*op) {
+				detail += "  —  [x] keep original name  [e] edit"
+			} else if m.savedRenameBase != nil && m.savedRenameBase[op.ID] != "" {
+				detail += "  —  [x] restore rename"
+			}
+		}
+		return detail
 	}
 	return " "
 }
