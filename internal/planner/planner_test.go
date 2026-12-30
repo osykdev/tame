@@ -345,3 +345,47 @@ func TestSmartRenameOnlyAllowsOpaqueFilenamesAndPreservesExtension(t *testing.T)
 		}
 	}
 }
+
+func TestToggleAndRenameParentFolderAffectsNestedSubfolders(t *testing.T) {
+	root := t.TempDir()
+	writeFixture(t, filepath.Join(root, "a.pdf"))
+	writeFixture(t, filepath.Join(root, "b.pdf"))
+	writeFixture(t, filepath.Join(root, "c.pdf"))
+	scan, _ := scanner.Scan(root, scanner.Options{})
+	opts := DefaultOptions()
+
+	plan := BuildPlan(scan, "nested", "", []RawOperation{
+		{From: "a.pdf", To: "Finance/Statements/a.pdf"},
+		{From: "b.pdf", To: "Finance/Tax/b.pdf"},
+		{From: "c.pdf", To: "Work/c.pdf"},
+	}, opts)
+
+	// Toggle parent folder Finance -> unselects both nested subfolders, leaves Work/ selected
+	ToggleFolder(plan, scan, "Finance", opts)
+	for _, op := range plan.Operations {
+		if (op.From == "a.pdf" || op.From == "b.pdf") && op.Selected {
+			t.Errorf("expected %s unselected when toggling parent Finance, got selected", op.From)
+		}
+		if op.From == "c.pdf" && !op.Selected {
+			t.Errorf("expected c.pdf in Work/ untouched")
+		}
+	}
+
+	// Rename parent folder Finance -> Personal/Money preserves nested subfolder suffixes!
+	if err := RenameFolderGroup(plan, scan, "Finance", "Personal/Money", opts); err != nil {
+		t.Fatalf("RenameFolderGroup parent: %v", err)
+	}
+	byFrom := map[string]Operation{}
+	for _, op := range plan.Operations {
+		byFrom[op.From] = op
+	}
+	if byFrom["a.pdf"].To != "Personal/Money/Statements/a.pdf" {
+		t.Errorf("expected Personal/Money/Statements/a.pdf, got %s", byFrom["a.pdf"].To)
+	}
+	if byFrom["b.pdf"].To != "Personal/Money/Tax/b.pdf" {
+		t.Errorf("expected Personal/Money/Tax/b.pdf, got %s", byFrom["b.pdf"].To)
+	}
+	if byFrom["c.pdf"].To != "Work/c.pdf" {
+		t.Errorf("expected Work/c.pdf untouched, got %s", byFrom["c.pdf"].To)
+	}
+}

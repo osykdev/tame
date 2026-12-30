@@ -3,6 +3,7 @@ package tui
 import (
 	"fmt"
 	"path"
+	"sort"
 	"strings"
 
 	"github.com/charmbracelet/bubbles/textinput"
@@ -166,10 +167,10 @@ func (m Model) handleReviewKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 	case "C":
 		if m.plan != nil && len(m.plan.Operations) > 0 {
-			groups := planner.GroupByDestDir(m.plan)
+			dirs := allTreeDirs(m.plan)
 			anyCollapsed := false
-			for _, g := range groups {
-				if m.collapsed[g.Dir] {
+			for _, d := range dirs {
+				if m.collapsed[d] {
 					anyCollapsed = true
 					break
 				}
@@ -184,12 +185,18 @@ func (m Model) handleReviewKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 					}
 				}
 			}
-			for _, g := range groups {
-				m.collapsed[g.Dir] = !anyCollapsed
+			for _, d := range dirs {
+				m.collapsed[d] = !anyCollapsed
 			}
 			m.rebuildAfterRows()
 			if curDir != "" {
-				m.selectFolderRow(curDir)
+				if !anyCollapsed {
+					// When collapsing all, select the shallowest ancestor (top-level folder) so cursor lands cleanly.
+					ancs := dirAncestors(curDir)
+					m.selectFolderRow(ancs[0])
+				} else {
+					m.selectFolderRow(curDir)
+				}
 			}
 			m.adjustScroll()
 		}
@@ -225,9 +232,14 @@ func (m Model) handleReviewKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if m.focus == paneBefore && m.scan != nil && len(m.scan.Entries) > 0 {
 			rel := m.scan.Entries[m.beforeCursor].RelPath
 			if op := m.findOpByFrom(rel); op != nil {
-				d := planner.DestDir(op.To)
-				if m.collapsed[d] {
-					m.collapsed[d] = false
+				expandedAny := false
+				for _, anc := range dirAncestors(planner.DestDir(op.To)) {
+					if m.collapsed[anc] {
+						m.collapsed[anc] = false
+						expandedAny = true
+					}
+				}
+				if expandedAny {
 					m.rebuildAfterRows()
 				}
 				m.selectOpRow(op.ID)
@@ -347,6 +359,34 @@ func (m Model) handleEditFolderKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if newDir == "" {
 			newDir = "."
 		}
+		// Migrate collapsed state from oldDir (and its subtree) to newDir cleanly.
+		if m.editOldDir != "." && m.editOldDir != newDir {
+			prefix := m.editOldDir + "/"
+			updated := make(map[string]bool, len(m.collapsed))
+			for k, v := range m.collapsed {
+				if !v {
+					continue
+				}
+				if k == m.editOldDir {
+					if newDir != "." {
+						updated[newDir] = true
+					}
+				} else if strings.HasPrefix(k, prefix) {
+					sub := strings.TrimPrefix(k, prefix)
+					if newDir == "." {
+						updated[sub] = true
+					} else {
+						updated[path.Join(newDir, sub)] = true
+					}
+				} else {
+					updated[k] = true
+				}
+			}
+			m.collapsed = updated
+			if m.collapsedByPlan != nil {
+				m.collapsedByPlan[m.activePlanIdx] = updated
+			}
+		}
 		m.mode = modeNormal
 		m.editLiveErr = ""
 		m.input.Blur()
@@ -422,6 +462,51 @@ func (m *Model) validateEditLive() {
 	m.editLiveDest = dest
 }
 
+// dirAncestors returns the ordered chain of directory paths from shallowest to deepest.
+// For "Finance/Statements", returns ["Finance", "Finance/Statements"]. For ".", returns ["."].
+func dirAncestors(dir string) []string {
+	if dir == "" || dir == "." {
+		return []string{"."}
+	}
+	parts := strings.Split(dir, "/")
+	out := make([]string, 0, len(parts))
+	cur := ""
+	for _, p := range parts {
+		if p == "" || p == "." {
+			continue
+		}
+		if cur == "" {
+			cur = p
+		} else {
+			cur = cur + "/" + p
+		}
+		out = append(out, cur)
+	}
+	if len(out) == 0 {
+		return []string{"."}
+	}
+	return out
+}
+
+// allTreeDirs returns every folder path (including intermediate parent folders) present in plan.
+func allTreeDirs(plan *planner.Plan) []string {
+	if plan == nil {
+		return nil
+	}
+	seen := make(map[string]bool)
+	for _, op := range plan.Operations {
+		for _, anc := range dirAncestors(planner.DestDir(op.To)) {
+			seen[anc] = true
+		}
+	}
+	dirs := make([]string, 0, len(seen))
+	for d := range seen {
+		dirs = append(dirs, d)
+	}
+	sort.Strings(dirs)
+	return dirs
+}
+
 func (m *Model) rebuildOpIndexes() {
 	if m.plan == nil {
 		m.opByID = nil
@@ -441,29 +526,109 @@ func (m *Model) rebuildOpIndexes() {
 		op := &m.plan.Operations[i]
 		m.opByID[op.ID] = op
 		m.opByFrom[op.From] = op
-		dir := planner.DestDir(op.To)
-		m.folderCounts[dir]++
-		if op.Selected && op.Status == planner.StatusValid {
-			m.folderStaged[dir]++
-			if planner.IsRenamed(*op) {
-				m.folderRenamed[dir]++
+		isStaged := op.Selected && op.Status == planner.StatusValid
+		isRenamed := isStaged && planner.IsRenamed(*op)
+		for _, anc := range dirAncestors(planner.DestDir(op.To)) {
+			m.folderCounts[anc]++
+			if isStaged {
+				m.folderStaged[anc]++
+			}
+			if isRenamed {
+				m.folderRenamed[anc]++
 			}
 		}
 	}
 }
 
+type afterTreeNode struct {
+	dir      string
+	name     string
+	children map[string]*afterTreeNode
+	ops      []*planner.Operation
+}
+
 func (m *Model) rebuildAfterRows() {
 	m.rebuildOpIndexes()
 	groups := planner.GroupByDestDir(m.plan)
-	rows := make([]treeRow, 0, len(m.plan.Operations)+len(groups))
+
+	rootChildren := make(map[string]*afterTreeNode)
+	var dotOps []*planner.Operation
+
 	for _, g := range groups {
-		rows = append(rows, treeRow{isFolder: true, dir: g.Dir})
-		if !m.collapsed[g.Dir] {
-			for _, op := range g.Operations {
-				rows = append(rows, treeRow{isFolder: false, dir: g.Dir, opID: op.ID})
+		if g.Dir == "." {
+			dotOps = append(dotOps, g.Operations...)
+			continue
+		}
+		parts := strings.Split(g.Dir, "/")
+		currMap := rootChildren
+		curPath := ""
+		var leaf *afterTreeNode
+		for _, seg := range parts {
+			if seg == "" || seg == "." {
+				continue
+			}
+			if curPath == "" {
+				curPath = seg
+			} else {
+				curPath = curPath + "/" + seg
+			}
+			node, ok := currMap[seg]
+			if !ok {
+				node = &afterTreeNode{
+					dir:      curPath,
+					name:     seg,
+					children: make(map[string]*afterTreeNode),
+				}
+				currMap[seg] = node
+			}
+			leaf = node
+			currMap = node.children
+		}
+		if leaf != nil {
+			leaf.ops = append(leaf.ops, g.Operations...)
+		}
+	}
+
+	rows := make([]treeRow, 0, len(m.plan.Operations)+len(groups)*2)
+	if len(dotOps) > 0 {
+		rows = append(rows, treeRow{isFolder: true, dir: ".", label: ".", depth: 0})
+		if !m.collapsed["."] {
+			for _, op := range dotOps {
+				rows = append(rows, treeRow{isFolder: false, dir: ".", depth: 1, opID: op.ID})
 			}
 		}
 	}
+
+	var walk func(children map[string]*afterTreeNode, depth int)
+	walk = func(children map[string]*afterTreeNode, depth int) {
+		names := make([]string, 0, len(children))
+		for name := range children {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			node := children[name]
+			rows = append(rows, treeRow{
+				isFolder: true,
+				dir:      node.dir,
+				label:    node.name,
+				depth:    depth,
+			})
+			if !m.collapsed[node.dir] {
+				walk(node.children, depth+1)
+				for _, op := range node.ops {
+					rows = append(rows, treeRow{
+						isFolder: false,
+						dir:      node.dir,
+						depth:    depth + 1,
+						opID:     op.ID,
+					})
+				}
+			}
+		}
+	}
+	walk(rootChildren, 0)
+
 	m.afterRows = rows
 	if m.afterCursor >= len(m.afterRows) {
 		m.afterCursor = max(0, len(m.afterRows)-1)
@@ -517,11 +682,12 @@ func (m *Model) syncAfterFromBefore() {
 	if op == nil {
 		return
 	}
-	d := planner.DestDir(op.To)
-	if m.collapsed[d] {
-		// Keep collapsed folders closed so large plans stay scannable; highlight the folder row.
-		m.selectFolderRow(d)
-		return
+	// Keep collapsed ancestor folders closed so large plans stay scannable; highlight shallowest collapsed ancestor.
+	for _, anc := range dirAncestors(planner.DestDir(op.To)) {
+		if m.collapsed[anc] {
+			m.selectFolderRow(anc)
+			return
+		}
 	}
 	m.selectOpRow(op.ID)
 }
@@ -896,12 +1062,17 @@ func (m Model) renderAfterPane(innerW int, vis int) string {
 		}
 
 		var line string
+		indent := strings.Repeat("  ", row.depth)
 		if row.isFolder {
 			caret := "▾"
 			if m.collapsed[row.dir] {
 				caret = "▸"
 			}
-			label := displayNFC(row.dir) + "/"
+			segName := row.label
+			if segName == "" {
+				segName = row.dir
+			}
+			label := displayNFC(segName) + "/"
 			if row.dir == "." {
 				label = "./ (root)"
 			}
@@ -917,17 +1088,17 @@ func (m Model) renderAfterPane(innerW int, vis int) string {
 
 			if renCount > 0 {
 				suffixPlain := fmt.Sprintf(" (%d · %d renamed)", count, renCount)
-				headPlain := fmt.Sprintf("%s%s %s", prefix, caret, label)
+				headPlain := fmt.Sprintf("%s%s%s %s", prefix, indent, caret, label)
 				if lipgloss.Width(headPlain)+lipgloss.Width(suffixPlain) <= innerW {
-					leftTxt := fmt.Sprintf("%s%s %s (%d · ", prefix, caret, label, count)
+					leftTxt := fmt.Sprintf("%s%s%s %s (%d · ", prefix, indent, caret, label, count)
 					renTxt := fmt.Sprintf("%d renamed", renCount)
 					line = rowStyle.Render(leftTxt) + renStyle.Render(renTxt) + rowStyle.Render(")")
 				} else {
-					raw := fmt.Sprintf("%s%s %s (%d · %d renamed)", prefix, caret, label, count, renCount)
+					raw := fmt.Sprintf("%s%s%s %s (%d · %d renamed)", prefix, indent, caret, label, count, renCount)
 					line = rowStyle.Render(truncateStr(raw, innerW))
 				}
 			} else {
-				raw := fmt.Sprintf("%s%s %s (%d)", prefix, caret, label, count)
+				raw := fmt.Sprintf("%s%s%s %s (%d)", prefix, indent, caret, label, count)
 				line = rowStyle.Render(truncateStr(raw, innerW))
 			}
 		} else {
@@ -969,10 +1140,10 @@ func (m Model) renderAfterPane(innerW int, vis int) string {
 				badgeStyled = " " + withCurBg(m.theme.editedBadge).Render("[edited]")
 			}
 
-			fixedW := lipgloss.Width(prefix) + 6 + lipgloss.Width(badgeRaw)
+			fixedW := lipgloss.Width(prefix) + len(indent) + 4 + lipgloss.Width(badgeRaw)
 			if fixedW >= innerW-4 {
 				badgeStyled = ""
-				fixedW = lipgloss.Width(prefix) + 6
+				fixedW = lipgloss.Width(prefix) + len(indent) + 4
 			}
 			nameBudget := max(4, innerW-fixedW)
 
@@ -993,13 +1164,13 @@ func (m Model) renderAfterPane(innerW int, vis int) string {
 			}
 
 			if isActiveCur {
-				line = m.theme.cursorRow.Render(prefix+"  ") + check + m.theme.cursorRow.Render(" ") + nameRendered + badgeStyled
+				line = m.theme.cursorRow.Render(prefix+indent) + check + m.theme.cursorRow.Render(" ") + nameRendered + badgeStyled
 			} else {
 				prefixStyled := prefix
 				if isCur {
 					prefixStyled = m.theme.dimText.Render(prefix)
 				}
-				line = prefixStyled + "  " + check + " " + nameRendered + badgeStyled
+				line = prefixStyled + indent + check + " " + nameRendered + badgeStyled
 			}
 		}
 

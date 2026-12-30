@@ -511,7 +511,17 @@ func EditDestination(plan *Plan, scan *scanner.ScanResult, opID string, input st
 	return nil
 }
 
-// RenameFolderGroup batch-renames the destination folder for all operations currently grouped under oldDir.
+// isDirOrDescendant reports whether destDir equals targetDir or is nested inside targetDir.
+// Root (".") matches only root itself so renaming/toggling root does not sweep subfolders.
+func isDirOrDescendant(destDir, targetDir string) bool {
+	if targetDir == "." {
+		return destDir == "."
+	}
+	return destDir == targetDir || strings.HasPrefix(destDir, targetDir+"/")
+}
+
+// RenameFolderGroup batch-renames the destination folder (and any nested subfolders under it)
+// for all operations currently grouped under oldDir.
 func RenameFolderGroup(plan *Plan, scan *scanner.ScanResult, oldDir string, newDirInput string, opts Options) error {
 	trimmed := strings.TrimSpace(newDirInput)
 	var cleanDir string
@@ -530,14 +540,28 @@ func RenameFolderGroup(plan *Plan, scan *scanner.ScanResult, oldDir string, newD
 
 	changed := false
 	for i := range plan.Operations {
-		if DestDir(plan.Operations[i].To) != oldDir {
+		curDir := DestDir(plan.Operations[i].To)
+		if !isDirOrDescendant(curDir, oldDir) {
 			continue
 		}
 		base := path.Base(plan.Operations[i].To)
-		if cleanDir == "" {
+		subRel := ""
+		if oldDir != "." && curDir != oldDir {
+			subRel = strings.TrimPrefix(curDir, oldDir+"/")
+		}
+		var nextDir string
+		switch {
+		case cleanDir != "" && subRel != "":
+			nextDir = path.Join(cleanDir, subRel)
+		case cleanDir != "":
+			nextDir = cleanDir
+		default:
+			nextDir = subRel
+		}
+		if nextDir == "" {
 			plan.Operations[i].To = base
 		} else {
-			plan.Operations[i].To = path.Join(cleanDir, base)
+			plan.Operations[i].To = path.Join(nextDir, base)
 		}
 		plan.Operations[i].UserEdited = true
 		plan.Operations[i].Warning = ""
@@ -566,12 +590,13 @@ func ToggleOperation(plan *Plan, scan *scanner.ScanResult, opID string, opts Opt
 	Revalidate(plan, scan, opts)
 }
 
-// ToggleFolder toggles all non-noop operations under dir (if any is unselected, selects all; else unselects all).
+// ToggleFolder toggles all non-noop operations under dir and any nested subfolders
+// (if any is unselected, selects all; else unselects all).
 func ToggleFolder(plan *Plan, scan *scanner.ScanResult, dir string, opts Options) {
 	anyUnselected := false
 	for i := range plan.Operations {
 		op := &plan.Operations[i]
-		if DestDir(op.To) != dir || op.Status == StatusNoOp || op.Status == StatusInvalid {
+		if !isDirOrDescendant(DestDir(op.To), dir) || op.Status == StatusNoOp || op.Status == StatusInvalid {
 			continue
 		}
 		if !op.Selected {
@@ -581,7 +606,7 @@ func ToggleFolder(plan *Plan, scan *scanner.ScanResult, dir string, opts Options
 	}
 	for i := range plan.Operations {
 		op := &plan.Operations[i]
-		if DestDir(op.To) != dir || op.Status == StatusNoOp || op.Status == StatusInvalid {
+		if !isDirOrDescendant(DestDir(op.To), dir) || op.Status == StatusNoOp || op.Status == StatusInvalid {
 			continue
 		}
 		op.Selected = anyUnselected

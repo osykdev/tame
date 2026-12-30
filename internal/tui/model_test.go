@@ -740,3 +740,128 @@ func TestReviewEscReturnsHomeAndClearsPromptState(t *testing.T) {
 		t.Fatalf("expected Prompt cleared on resetToHome, got %q", m.opts.Prompt)
 	}
 }
+
+func TestNestedTreeIndentationIndependentCollapseAndParentActions(t *testing.T) {
+	root := t.TempDir()
+	_ = os.WriteFile(filepath.Join(root, "1.pdf"), []byte("pdf"), 0o644)
+	_ = os.WriteFile(filepath.Join(root, "계약서.pdf"), []byte("pdf"), 0o644)
+	_ = os.WriteFile(filepath.Join(root, "세금.pdf"), []byte("pdf"), 0o644)
+
+	opts := planner.DefaultOptions()
+	opts.SmartRename = true
+	prov := &fakeProvider{
+		resp: &llm.PlanResponse{
+			Options: []llm.PlanOption{
+				{
+					Title:   "Nested Tree",
+					Summary: "Hierarchical tree",
+					Operations: []planner.RawOperation{
+						{From: "1.pdf", To: "금융·주거/거래·대출/보험보장내역.pdf", Reason: "insurance"},
+						{From: "계약서.pdf", To: "금융·주거/거래·대출/계약서.pdf", Reason: "contract"},
+						{From: "세금.pdf", To: "금융·주거/보험·세금/세금.pdf", Reason: "tax"},
+					},
+				},
+			},
+		},
+	}
+
+	m := NewModel(Options{
+		TargetPath:    root,
+		ScanOpts:      scanner.Options{},
+		PlanOpts:      opts,
+		Provider:      prov,
+		EndpointLabel: "openai/gpt-6-luna",
+		Store:         history.NewStore(t.TempDir()),
+	})
+	next, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
+	m = next.(Model)
+	next, _ = m.Update(m.scanCmd()())
+	m = next.(Model)
+	next, _ = m.Update(keyMsg("enter"))
+	m = next.(Model)
+	next, _ = m.Update(m.planCmd("", false)())
+	m = next.(Model)
+
+	// Expect hierarchical rows:
+	// [0] 금융·주거 (depth 0, folder)
+	// [1] 금융·주거/거래·대출 (depth 1, folder, label 거래·대출)
+	// [2] 1.pdf (depth 2, file)
+	// [3] 계약서.pdf (depth 2, file)
+	// [4] 금융·주거/보험·세금 (depth 1, folder, label 보험·세금)
+	// [5] 세금.pdf (depth 2, file)
+	if len(m.afterRows) != 6 {
+		t.Fatalf("expected 6 hierarchical tree rows, got %d: %+v", len(m.afterRows), m.afterRows)
+	}
+	if !m.afterRows[0].isFolder || m.afterRows[0].dir != "금융·주거" || m.afterRows[0].depth != 0 {
+		t.Fatalf("unexpected root folder row: %+v", m.afterRows[0])
+	}
+	if !m.afterRows[1].isFolder || m.afterRows[1].dir != "금융·주거/거래·대출" || m.afterRows[1].label != "거래·대출" || m.afterRows[1].depth != 1 {
+		t.Fatalf("unexpected child folder row: %+v", m.afterRows[1])
+	}
+	if m.afterRows[2].isFolder || m.afterRows[2].depth != 2 {
+		t.Fatalf("unexpected nested file row: %+v", m.afterRows[2])
+	}
+
+	view := m.View()
+	// Parent shows aggregate count (3 · 1 renamed), child shows segment name without duplicating parent prefix!
+	if !strings.Contains(view, "금융·주거/ (3 · 1 renamed)") {
+		t.Fatalf("expected parent aggregate count in tree view:\n%s", view)
+	}
+	if strings.Contains(view, "금융·주거/거래·대출/") {
+		t.Fatalf("expected nested child folder rendered as indented segment '거래·대출/', not flattened '금융·주거/거래·대출/':\n%s", view)
+	}
+	if !strings.Contains(view, "거래·대출/ (2 · 1 renamed)") || !strings.Contains(view, "보험·세금/ (1)") {
+		t.Fatalf("expected indented child folders with their own counts:\n%s", view)
+	}
+
+	// Verify split-pane border alignment with nested indented Korean folders
+	var boxLines []string
+	for _, line := range strings.Split(view, "\n") {
+		if strings.Contains(line, "╭") || strings.Contains(line, "│") || strings.Contains(line, "╰") {
+			boxLines = append(boxLines, line)
+		}
+	}
+	wantW := lipgloss.Width(boxLines[0])
+	for i, bl := range boxLines {
+		if gotW := lipgloss.Width(bl); gotW != wantW {
+			t.Errorf("nested tree box line %d width mismatch: got %d, want %d\nline: %q", i, gotW, wantW, bl)
+		}
+	}
+
+	// Collapse ONLY child folder 거래·대출/ (cursor down -> row [1] -> press 'c')
+	next, _ = m.Update(keyMsg("down"))
+	m = next.(Model)
+	next, _ = m.Update(keyMsg("c"))
+	m = next.(Model)
+	if !m.collapsed["금융·주거/거래·대출"] || m.collapsed["금융·주거"] {
+		t.Fatalf("expected only child folder collapsed, got %+v", m.collapsed)
+	}
+	// Rows should now be: 금융·주거, 거래·대출(collapsed), 보험·세금, 세금.pdf -> 4 rows!
+	if len(m.afterRows) != 4 {
+		t.Fatalf("expected 4 rows after collapsing child folder, got %d", len(m.afterRows))
+	}
+
+	// Move up to parent 금융·주거 and collapse it -> hides all children (1 row total!)
+	next, _ = m.Update(keyMsg("up"))
+	m = next.(Model)
+	next, _ = m.Update(keyMsg("c"))
+	m = next.(Model)
+	if len(m.afterRows) != 1 {
+		t.Fatalf("expected 1 row after collapsing parent folder, got %d", len(m.afterRows))
+	}
+
+	// Toggle Space on parent folder -> unstages all 3 files across both nested subfolders!
+	next, _ = m.Update(keyMsg(" "))
+	m = next.(Model)
+	staged, _, _ := m.plan.Stats()
+	if staged != 0 {
+		t.Fatalf("expected parent Space toggle to unstage all 3 descendant files, got staged=%d", staged)
+	}
+
+	// Press 'C' -> expands both parent and child folders back to all 6 rows!
+	next, _ = m.Update(keyMsg("C"))
+	m = next.(Model)
+	if len(m.afterRows) != 6 {
+		t.Fatalf("expected 'C' to expand all nested folders to 6 rows, got %d", len(m.afterRows))
+	}
+}

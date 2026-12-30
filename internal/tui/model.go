@@ -123,6 +123,8 @@ type updateCheckMsg struct {
 type treeRow struct {
 	isFolder bool
 	dir      string
+	label    string
+	depth    int
 	opID     string
 }
 
@@ -601,8 +603,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			for i, p := range m.plans {
 				cm := make(map[string]bool)
 				if defaultCollapse {
-					for _, g := range planner.GroupByDestDir(p) {
-						cm[g.Dir] = true
+					for _, d := range allTreeDirs(p) {
+						cm[d] = true
 					}
 				}
 				m.collapsedByPlan[i] = cm
