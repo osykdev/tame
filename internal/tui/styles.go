@@ -9,6 +9,7 @@ import (
 )
 
 type theme struct {
+	highlightBg   lipgloss.AdaptiveColor
 	title         lipgloss.Style
 	meta          lipgloss.Style
 	activeBorder  lipgloss.Style
@@ -21,6 +22,11 @@ type theme struct {
 	unstagedCheck lipgloss.Style
 	editedBadge   lipgloss.Style
 	conflictBadge lipgloss.Style
+	renameOld     lipgloss.Style
+	renameArrow   lipgloss.Style
+	renameNew     lipgloss.Style
+	renameBadge   lipgloss.Style
+	renameMarker  lipgloss.Style
 	noopText      lipgloss.Style
 	dimText       lipgloss.Style
 	statusOK      lipgloss.Style
@@ -38,10 +44,12 @@ func defaultTheme() theme {
 	borderDim := lipgloss.AdaptiveColor{Light: "#D1D5DB", Dark: "#374151"}
 	green := lipgloss.AdaptiveColor{Light: "#059669", Dark: "#34D399"}
 	amber := lipgloss.AdaptiveColor{Light: "#D97706", Dark: "#FBBF24"}
+	cyan := lipgloss.AdaptiveColor{Light: "#0284C7", Dark: "#38BDF8"}
 	red := lipgloss.AdaptiveColor{Light: "#DC2626", Dark: "#F87171"}
 	highlightBg := lipgloss.AdaptiveColor{Light: "#EFF6FF", Dark: "#1E293B"}
 
 	return theme{
+		highlightBg:   highlightBg,
 		title:         lipgloss.NewStyle().Bold(true).Foreground(accent),
 		meta:          lipgloss.NewStyle().Foreground(muted),
 		activeBorder:  lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(accent).Padding(0, 1),
@@ -54,6 +62,11 @@ func defaultTheme() theme {
 		unstagedCheck: lipgloss.NewStyle().Foreground(muted),
 		editedBadge:   lipgloss.NewStyle().Foreground(amber),
 		conflictBadge: lipgloss.NewStyle().Foreground(red).Bold(true),
+		renameOld:     lipgloss.NewStyle().Foreground(muted),
+		renameArrow:   lipgloss.NewStyle().Foreground(amber).Bold(true),
+		renameNew:     lipgloss.NewStyle().Foreground(cyan).Bold(true),
+		renameBadge:   lipgloss.NewStyle().Foreground(cyan).Bold(true),
+		renameMarker:  lipgloss.NewStyle().Foreground(amber).Bold(true),
 		noopText:      lipgloss.NewStyle().Foreground(muted),
 		dimText:       lipgloss.NewStyle().Foreground(muted),
 		statusOK:      lipgloss.NewStyle().Foreground(green).Bold(true),

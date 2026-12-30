@@ -24,7 +24,7 @@ Rule-based organizers work great for *"put every `.png` into `Images/`"*, but br
 - **Metadata-only & cost-transparent**: Shows file count, active model, and estimated tokens before any API call.
 - **BYOK + Local-first**: One OpenAI-compatible HTTP client works with **OpenAI** (`gpt-6-luna`, `gpt-6.2-sol`), **Google Gemini** (`gemini-3.8-flash`), **Ollama** (`qwen3.5:9b`, `gemma4:12b`), and **OpenRouter** — with live `/models` discovery, automatic fixed-temperature compatibility, and `json_schema` → `json_object` fallback for local models.
 - **3 Adaptive Organization Strategies**: Proposes 3 genuinely distinct, data-driven folder structures per run (drawing from *Nested Tree*, *By Topic*, *Numbered*, *Year & Topic*, *By Purpose*, *By Context*, *By Format*) — flip through them instantly with `←`/`→` while keeping `Before` synchronized.
-- **Opt-In Smart Deep Peek & Cryptic Rename (`--deep` / `[d]`, `--smart-rename` / `[n]`)**: Metadata-only by default, with one-keystroke local peeking into unreadable files (`Safari.pdf`, `1.pdf`, `20231016.hwp`, `1-8.xlsx`, `archive.zip`) using pure-Go PDF (`ToUnicode` CMap), HWP (`PrvText`), DOCX/XLSX/PPTX/HWPX, ZIP manifest, and EXIF extraction — **automatically redacting PII** (Korean RRN, phone numbers, emails, card/bank numbers, API keys) locally before sending snippets, and optionally renaming *only* cryptic filenames while keeping clear human names untouched.
+- **Opt-In Smart Deep Peek & Smart Rename (`--deep` / `[d]`, `--smart-rename` / `[n]`)**: Metadata-only by default, with one-keystroke local peeking into unreadable files (`Safari.pdf`, `1.pdf`, `20231016.hwp`, `1-8.xlsx`, `archive.zip`) using pure-Go PDF (`ToUnicode` CMap), HWP (`PrvText`), DOCX/XLSX/PPTX/HWPX, ZIP manifest, and EXIF extraction — **automatically redacting PII** (Korean RRN, phone numbers, emails, card/bank numbers, API keys) locally before sending snippets, and optionally renaming *only* unreadable filenames while keeping clear human names untouched.
 - **One Unified Engine from 5 to 5,000+ Files**: Every folder runs the same integer-ID planning engine — conservative local pattern clustering, unambiguous extension fast-track, deterministic timeline resolution, inline 1-call classification (`<= 40` unique files), few-shot grounded parallel batch classification (6 concurrent workers), **Self-Audit Micro-Split** (automatically breaking up overcrowded catch-all folders), O(1) TUI rendering, and an append-only WAL journal that applies thousands of moves in under a second.
 - **Split-pane Before | After TUI**: Side-by-side preview (with responsive tabbed fallback under 100 columns), `Space` per-file/per-folder staging toggles, **`e` inline destination editing** with live validation, and **`r` natural-language re-planning** that preserves your manual edits.
 - **Transactional JSON journal & `tame undo`**: Every move is flushed incrementally to `~/.local/state/tame/history/<tx-id>.json`. `tame undo` runs all-or-nothing pre-checks, restores files in reverse order, and removes newly created empty folders without ever overwriting existing files.
@@ -127,9 +127,9 @@ tame history         # inspect past transactions
 | `↑/↓` or `j/k` | Move cursor (Before & After panes stay synchronized across all 3 strategies) |
 | `PgUp/PgDn` or `Ctrl+U/D` | Jump-scroll long file, model, or folder lists (`Home`/`End` for top/bottom) |
 | `Space` | Stage/unstage a file or an entire destination folder |
-| `c` | Collapse / expand a destination folder |
+| `c` / `C` | Collapse or expand the focused folder (`c`) or all folders at once (`C`) |
 | `a` | Toggle all valid moves |
-| `e` | Edit destination folder inline (or batch-rename a folder group) with live validation |
+| `e` | Edit destination folder inline (or full path for smart-renamed files, or batch-rename a folder group) with live validation |
 | `r` | Refine the active strategy with a follow-up prompt (shows token estimate first; preserves manual edits & toggles) |
 | `Tab` | Switch pane focus (or switch Before/After view on narrow `< 100` col terminals) |
 | `Enter` | Apply staged moves from the active strategy atomically |
@@ -151,8 +151,8 @@ tame ~/Downloads --yes              # applies option 1 by default
 tame ~/Downloads --yes --option 2   # applies option 2
 
 # Opt-in flags (off by default for maximum safety)
-tame ~/Downloads --deep             # locally peek inside cryptic files (PDF/HWP/Office/ZIP/EXIF) with PII redaction
-tame ~/Downloads --smart-rename     # rename only cryptic filenames (Safari.pdf, 1.pdf) while keeping clear names intact
+tame ~/Downloads --deep             # locally peek inside unreadable files (PDF/HWP/Office/ZIP/EXIF) with PII redaction
+tame ~/Downloads --smart-rename     # rename only unreadable filenames (Safari.pdf, 1.pdf) while keeping clear names intact
 tame ~/Downloads --recursive        # include subdirectories
 tame ~/Downloads --rename           # allow renaming all filenames in addition to folder moves
 tame ~/Downloads --include-hidden   # include dotfiles (.git & .DS_Store remain always protected)

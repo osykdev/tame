@@ -324,4 +324,24 @@ func TestSmartRenameOnlyAllowsOpaqueFilenamesAndPreservesExtension(t *testing.T)
 	if got := byFrom["수강확인서.pdf"]; got.Status != StatusValid || got.To != "교육/수강확인서.pdf" {
 		t.Fatalf("expected clear filename 수강확인서.pdf kept verbatim under SmartRename, got %+v", got)
 	}
+
+	// Inline editing an opaque file under SmartRename allows editing both folder & filename (preserving extension).
+	if err := EditDestination(plan, scan, byFrom["Safari.pdf"].ID, "금융/카드명세서", opts); err != nil {
+		t.Fatalf("EditDestination opaque: %v", err)
+	}
+	// Inline editing a clear file under SmartRename edits folder only and preserves original basename.
+	if err := EditDestination(plan, scan, byFrom["수강확인서.pdf"].ID, "문서/2026", opts); err != nil {
+		t.Fatalf("EditDestination clear: %v", err)
+	}
+	if plan.RenamedCount() != 1 {
+		t.Fatalf("expected RenamedCount=1, got %d", plan.RenamedCount())
+	}
+	for _, op := range plan.Operations {
+		if op.From == "Safari.pdf" && op.To != "금융/카드명세서.pdf" {
+			t.Errorf("expected opaque inline edit -> 금융/카드명세서.pdf, got %s", op.To)
+		}
+		if op.From == "수강확인서.pdf" && op.To != "문서/2026/수강확인서.pdf" {
+			t.Errorf("expected clear inline edit -> 문서/2026/수강확인서.pdf, got %s", op.To)
+		}
+	}
 }

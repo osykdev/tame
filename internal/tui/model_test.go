@@ -143,9 +143,9 @@ func TestTUISplitPaneEditRefineAndApplyFlow(t *testing.T) {
 		t.Fatalf("expected StateReview, got %v", m.State())
 	}
 
-	// Verify initial focus is Before and wide split-pane renders BOTH panes with aligned borders
-	if m.focus != paneBefore {
-		t.Fatalf("expected initial focus in StateReview to be paneBefore, got %v", m.focus)
+	// Verify initial focus is After and wide split-pane renders BOTH panes with aligned borders
+	if m.focus != paneAfter {
+		t.Fatalf("expected initial focus in StateReview to be paneAfter, got %v", m.focus)
 	}
 	wideView := m.View()
 	if !strings.Contains(wideView, "Before (current") || !strings.Contains(wideView, "After") {
@@ -172,7 +172,8 @@ func TestTUISplitPaneEditRefineAndApplyFlow(t *testing.T) {
 		t.Errorf("expected both split-pane boxes to share top and bottom border rows:\ntop:    %q\nbottom: %q", boxLines[0], boxLines[len(boxLines)-1])
 	}
 
-	// Focused on Before: [0]=invoice.pdf, [1]=spec.md. Move down to spec.md and inline edit to "engineering"
+	// Focused on After: [0]=docs/ folder, [1]=spec.md, [2]=receipts/ folder, [3]=invoice.pdf.
+	// Move down to spec.md and inline edit to "engineering"
 	next, _ = m.Update(keyMsg("down"))
 	m = next.(Model)
 	next, _ = m.Update(keyMsg("e"))
@@ -363,7 +364,9 @@ func TestSwitchBetweenThreeStrategyOptionsWithLeftRight(t *testing.T) {
 		t.Fatalf("expected active tab [1/3 By Topic] in view:\n%s", m.View())
 	}
 
-	// Toggle first file off in Option 1, then switch right to Option 2
+	// Switch to Before pane to toggle first file off in Option 1, then switch right to Option 2
+	next, _ = m.Update(keyMsg("tab"))
+	m = next.(Model)
 	next, _ = m.Update(keyMsg(" "))
 	m = next.(Model)
 	next, _ = m.Update(keyMsg("right"))
@@ -458,25 +461,25 @@ func TestReviewJumpScrollingKeys(t *testing.T) {
 	next, _ = m.Update(m.planCmd("", false)())
 	m = next.(Model)
 
-	// pgdown jumps multiple entries down in Before pane
+	// pgdown jumps multiple entries down in After pane (1 folder + 25 files = 26 rows)
 	next, _ = m.Update(keyMsg("pgdown"))
 	m = next.(Model)
-	if m.beforeCursor < 5 {
-		t.Fatalf("expected pgdown to jump multiple rows, got beforeCursor=%d", m.beforeCursor)
+	if m.afterCursor < 5 {
+		t.Fatalf("expected pgdown to jump multiple rows, got afterCursor=%d", m.afterCursor)
 	}
 
-	// end jumps to last file
+	// end jumps to last row
 	next, _ = m.Update(keyMsg("end"))
 	m = next.(Model)
-	if m.beforeCursor != 24 {
-		t.Fatalf("expected end to reach last item (24), got %d", m.beforeCursor)
+	if m.afterCursor != 25 {
+		t.Fatalf("expected end to reach last item (25), got %d", m.afterCursor)
 	}
 
-	// home jumps back to first file
+	// home jumps back to first row
 	next, _ = m.Update(keyMsg("home"))
 	m = next.(Model)
-	if m.beforeCursor != 0 {
-		t.Fatalf("expected home to return to 0, got %d", m.beforeCursor)
+	if m.afterCursor != 0 {
+		t.Fatalf("expected home to return to 0, got %d", m.afterCursor)
 	}
 }
 
@@ -532,14 +535,14 @@ func TestLargeFolderPreflightProgressAndCollapsedOverview(t *testing.T) {
 		t.Fatalf("expected clean percentage progress in StatePlanning:\n%s", m.View())
 	}
 
-	// 3. Arriving at Review with >150 ops keeps focus on Before AND keeps After folders collapsed!
+	// 3. Arriving at Review with >150 ops starts focused on After AND keeps After folders collapsed!
 	next, _ = m.Update(m.planCmd("", false)())
 	m = next.(Model)
 	if m.State() != StateReview {
 		t.Fatalf("expected StateReview, got %v", m.State())
 	}
-	if m.focus != paneBefore {
-		t.Fatalf("expected initial focus on paneBefore, got %v", m.focus)
+	if m.focus != paneAfter {
+		t.Fatalf("expected initial focus on paneAfter, got %v", m.focus)
 	}
 	if !m.collapsed["Photos"] || !m.collapsed["Notes"] {
 		t.Fatalf("expected After folders collapsed by default for >150 ops, got %+v", m.collapsed)
@@ -549,7 +552,24 @@ func TestLargeFolderPreflightProgressAndCollapsedOverview(t *testing.T) {
 		t.Fatalf("expected 2 collapsed folder rows in After, got %d", len(m.afterRows))
 	}
 
-	// 4. Pressing 'e' from Before expands the focused file's collapsed folder and enters modeEditFile
+	// 4. Pressing 'C' expands all folders at once, and pressing 'C' again collapses all back!
+	next, _ = m.Update(keyMsg("C"))
+	m = next.(Model)
+	if m.collapsed["Photos"] || m.collapsed["Notes"] {
+		t.Fatalf("expected 'C' to expand all folders, got %+v", m.collapsed)
+	}
+	if len(m.afterRows) != 182 {
+		t.Fatalf("expected 182 expanded rows (2 folders + 180 files), got %d", len(m.afterRows))
+	}
+	next, _ = m.Update(keyMsg("C"))
+	m = next.(Model)
+	if !m.collapsed["Photos"] || !m.collapsed["Notes"] {
+		t.Fatalf("expected second 'C' to collapse all folders, got %+v", m.collapsed)
+	}
+
+	// 5. Switching to Before and pressing 'e' expands the focused file's collapsed folder and enters modeEditFile
+	next, _ = m.Update(keyMsg("tab"))
+	m = next.(Model)
 	next, _ = m.Update(keyMsg("e"))
 	m = next.(Model)
 	if m.mode != modeEditFile || m.collapsed["Photos"] {
@@ -577,17 +597,20 @@ func TestPreflightDeepPeekAndSmartRenameToggles(t *testing.T) {
 	if m.opaqueCount != 2 {
 		t.Fatalf("expected 2 opaque files detected, got %d", m.opaqueCount)
 	}
-	if !strings.Contains(m.View(), "2 cryptic files") {
-		t.Fatalf("expected cryptic files hint in Preflight:\n%s", m.View())
+	if !strings.Contains(m.View(), "2 unreadable filenames") {
+		t.Fatalf("expected unreadable filenames hint in Preflight:\n%s", m.View())
+	}
+	if strings.Contains(strings.ToLower(m.View()), "cryptic") {
+		t.Fatalf("expected no 'cryptic' wording in Preflight:\n%s", m.View())
 	}
 
-	// Pressing 'n' enables Smart Cryptic Rename and auto-enables Deep Peek when opaque files exist.
+	// Pressing 'n' enables Smart Rename and auto-enables Deep Peek when opaque files exist.
 	next, _ = m.Update(keyMsg("n"))
 	m = next.(Model)
 	if !m.opts.PlanOpts.SmartRename || !m.deepPeek {
 		t.Fatalf("expected 'n' to enable SmartRename & DeepPeek, smartRename=%v deepPeek=%v", m.opts.PlanOpts.SmartRename, m.deepPeek)
 	}
-	if !strings.Contains(m.View(), "Smart Deep Peek ON") || !strings.Contains(m.View(), "cryptic filenames only") {
+	if !strings.Contains(m.View(), "Smart Deep Peek") || !strings.Contains(m.View(), "unreadable filenames only") {
 		t.Fatalf("expected Deep Peek & Smart Rename ON in Preflight:\n%s", m.View())
 	}
 
@@ -596,6 +619,88 @@ func TestPreflightDeepPeekAndSmartRenameToggles(t *testing.T) {
 	m = next.(Model)
 	if m.deepPeek {
 		t.Fatal("expected 'd' to toggle Deep Peek OFF")
+	}
+}
+
+func TestSmartRenameHighlightsBadgesAndInlinePathEdit(t *testing.T) {
+	root := t.TempDir()
+	_ = os.WriteFile(filepath.Join(root, "1.pdf"), []byte("pdf"), 0o644)
+	_ = os.WriteFile(filepath.Join(root, "수강확인서.pdf"), []byte("pdf"), 0o644)
+
+	opts := planner.DefaultOptions()
+	opts.SmartRename = true
+	prov := &fakeProvider{
+		resp: &llm.PlanResponse{
+			Summary: "Smart rename test",
+			Operations: []planner.RawOperation{
+				{From: "1.pdf", To: "금융/보험상품_보장내용.pdf", Reason: "insurance document"},
+				{From: "수강확인서.pdf", To: "금융/수강확인서.pdf", Reason: "certificate"},
+			},
+		},
+	}
+
+	m := NewModel(Options{
+		TargetPath:    root,
+		ScanOpts:      scanner.Options{},
+		PlanOpts:      opts,
+		Provider:      prov,
+		EndpointLabel: "openai/gpt-6-luna",
+		Store:         history.NewStore(t.TempDir()),
+	})
+	next, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
+	m = next.(Model)
+	next, _ = m.Update(m.scanCmd()())
+	m = next.(Model)
+	next, _ = m.Update(keyMsg("enter"))
+	m = next.(Model)
+	next, _ = m.Update(m.planCmd("", false)())
+	m = next.(Model)
+
+	view := m.View()
+	if !strings.Contains(view, "1 renamed") {
+		t.Fatalf("expected '1 renamed' badge in header & folder row:\n%s", view)
+	}
+	if !strings.Contains(view, "✎") {
+		t.Fatalf("expected rename marker '✎' in Before pane:\n%s", view)
+	}
+	if !strings.Contains(view, "1.pdf") || !strings.Contains(view, "보험상품_보장내용.pdf") {
+		t.Fatalf("expected old -> new filename in After pane:\n%s", view)
+	}
+
+	// Verify stable vertical height (no jitter) between folder row [0] and file row [1]
+	linesOnFolder := strings.Count(view, "\n")
+	next, _ = m.Update(keyMsg("down"))
+	m = next.(Model)
+	linesOnFile := strings.Count(m.View(), "\n")
+	if linesOnFolder != linesOnFile {
+		t.Fatalf("expected stable screen height between folder (%d lines) and file (%d lines) rows", linesOnFolder, linesOnFile)
+	}
+
+	// Cursor is now on 1.pdf (opaque) -> pressing 'e' opens full destination path editor!
+	next, _ = m.Update(keyMsg("e"))
+	m = next.(Model)
+	if m.mode != modeEditFile {
+		t.Fatalf("expected modeEditFile, got %v", m.mode)
+	}
+	if m.input.Value() != "금융/보험상품_보장내용.pdf" {
+		t.Fatalf("expected full smart-renamed destination path prefilled, got %q", m.input.Value())
+	}
+	// User tweaks filename without typing .pdf -> extension must be preserved automatically!
+	m.input.SetValue("금융/자동차보험_보장내역")
+	m.validateEditLive()
+	next, _ = m.Update(keyMsg("enter"))
+	m = next.(Model)
+	if op := m.findOpByFrom("1.pdf"); op == nil || op.To != "금융/자동차보험_보장내역.pdf" {
+		t.Fatalf("expected smart-rename inline edit with preserved extension, got %+v", op)
+	}
+
+	// Apply and verify Done screen reports Renamed files count
+	next, _ = m.Update(keyMsg("enter"))
+	m = next.(Model)
+	next, _ = m.Update(m.applyCmd()())
+	m = next.(Model)
+	if m.State() != StateDone || !strings.Contains(m.View(), "Renamed files") {
+		t.Fatalf("expected Done screen to show Renamed files count:\n%s", m.View())
 	}
 }
 

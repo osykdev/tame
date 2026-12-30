@@ -3,6 +3,7 @@ package tui
 import (
 	"context"
 	"fmt"
+	"path"
 	"strings"
 	"time"
 
@@ -182,6 +183,8 @@ type Model struct {
 	opByID          map[string]*planner.Operation
 	opByFrom        map[string]*planner.Operation
 	folderCounts    map[string]int
+	folderStaged    map[string]int
+	folderRenamed   map[string]int
 	afterRows       []treeRow
 	afterCursor     int
 	afterOffset     int
@@ -212,7 +215,7 @@ func NewModel(opts Options) Model {
 		height:          30,
 		spinner:         sp,
 		input:           ti,
-		focus:           paneBefore,
+		focus:           paneAfter,
 		mode:            modeNormal,
 		deepPeek:        opts.DeepPeek,
 		collapsedByPlan: make(map[int]map[string]bool),
@@ -613,12 +616,12 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.mode = modeNormal
 		m.rebuildAfterRows()
 		if !msg.isRefine {
-			m.focus = paneBefore
+			m.focus = paneAfter
 			m.beforeCursor = 0
 			m.beforeOffset = 0
 			m.afterCursor = 0
 			m.afterOffset = 0
-			m.syncAfterFromBefore()
+			m.syncBeforeFromAfter()
 		} else {
 			m.syncBeforeFromAfter()
 		}
@@ -828,6 +831,8 @@ func (m *Model) resetToHome() {
 	m.opByID = nil
 	m.opByFrom = nil
 	m.folderCounts = nil
+	m.folderStaged = nil
+	m.folderRenamed = nil
 	m.afterRows = nil
 	m.afterCursor = 0
 	m.afterOffset = 0
@@ -845,18 +850,24 @@ func (m Model) viewPreflight() string {
 	b.WriteString("\n")
 	b.WriteString("  " + m.theme.title.Render("tame") + " " + m.theme.meta.Render(displayNFC(m.scan.Root)) + "\n\n")
 
-	privacyLine := "metadata only (file contents are never read or sent)"
+	privacyLine := m.theme.dimText.Render("metadata only (file contents are never read or sent)")
 	if m.deepPeek {
-		privacyLine = fmt.Sprintf("Smart Deep Peek ON (%d peeked locally · PII auto-masked)", len(m.deepHints))
+		if len(m.deepHints) > 0 {
+			privacyLine = m.theme.statusOK.Render("ON") + fmt.Sprintf(" (Smart Deep Peek · %d peeked locally · PII auto-masked)", len(m.deepHints))
+		} else {
+			privacyLine = m.theme.statusOK.Render("ON") + " " + m.theme.dimText.Render("(Smart Deep Peek · no unreadable files to peek)")
+		}
 	} else if m.opaqueCount > 0 {
-		privacyLine = fmt.Sprintf("metadata only (%d cryptic files — press [d] for Deep Peek)", m.opaqueCount)
+		privacyLine = fmt.Sprintf("metadata only (%s · [d] Deep Peek)",
+			m.theme.statusWarn.Render(fmt.Sprintf("%d unreadable filenames", m.opaqueCount)),
+		)
 	}
 
-	renameLine := "OFF (keep original filenames)"
+	renameLine := m.theme.dimText.Render("OFF (keep original filenames)")
 	if m.opts.PlanOpts.AllowRename {
-		renameLine = "ALL files (--rename)"
+		renameLine = m.theme.statusWarn.Render("ALL") + " (rename all files via --rename)"
 	} else if m.opts.PlanOpts.SmartRename {
-		renameLine = "ON (cryptic filenames only · clear names untouched)"
+		renameLine = m.theme.statusOK.Render("ON") + " (unreadable filenames only · clear names untouched)"
 	}
 
 	lines := []string{
@@ -870,10 +881,10 @@ func (m Model) viewPreflight() string {
 	if m.opts.Prompt != "" {
 		lines = append(lines, fmt.Sprintf("Instruction      : %q", m.opts.Prompt))
 	} else {
-		lines = append(lines, "Instruction      : (auto semantic grouping)")
+		lines = append(lines, "Instruction      : "+m.theme.dimText.Render("(auto semantic grouping)"))
 	}
 
-	box := m.theme.activeBorder.Width(min(82, max(54, m.width-4))).Render(strings.Join(lines, "\n"))
+	box := m.theme.activeBorder.Width(min(84, max(56, m.width-4))).Render(strings.Join(lines, "\n"))
 	b.WriteString(lipgloss.NewStyle().MarginLeft(2).Render(box) + "\n\n")
 
 	if m.editingPreflight {
@@ -902,13 +913,25 @@ func (m Model) viewDone() string {
 		return b.String()
 	}
 
+	renamedCnt := 0
+	for _, mv := range m.tx.Moves {
+		if displayNFC(path.Base(mv.From)) != displayNFC(path.Base(mv.To)) {
+			renamedCnt++
+		}
+	}
+
 	lines := []string{
 		m.theme.statusOK.Render(fmt.Sprintf("✓ Organized %d file(s)", len(m.tx.Moves))),
 		fmt.Sprintf("Created directories : %d", len(m.tx.CreatedDirs)),
+	}
+	if renamedCnt > 0 {
+		lines = append(lines, fmt.Sprintf("Renamed files       : %s", m.theme.renameBadge.Render(fmt.Sprintf("%d", renamedCnt))))
+	}
+	lines = append(lines,
 		fmt.Sprintf("Transaction ID      : %s", m.tx.ID),
 		"",
-		m.theme.paneTitle.Render("Undo anytime: ") + fmt.Sprintf("tame undo %s", m.tx.ID),
-	}
+		m.theme.paneTitle.Render("Undo anytime: ")+fmt.Sprintf("tame undo %s", m.tx.ID),
+	)
 	box := m.theme.activeBorder.Width(min(74, max(48, m.width-4))).Render(strings.Join(lines, "\n"))
 	b.WriteString(lipgloss.NewStyle().MarginLeft(2).Render(box) + "\n\n")
 	b.WriteString("  " + m.theme.helpBar.Render(exitHint) + "\n")

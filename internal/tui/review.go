@@ -164,6 +164,37 @@ func (m Model) handleReviewKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 
+	case "C":
+		if m.plan != nil && len(m.plan.Operations) > 0 {
+			groups := planner.GroupByDestDir(m.plan)
+			anyCollapsed := false
+			for _, g := range groups {
+				if m.collapsed[g.Dir] {
+					anyCollapsed = true
+					break
+				}
+			}
+			curDir := ""
+			if len(m.afterRows) > 0 && m.afterCursor < len(m.afterRows) {
+				row := m.afterRows[m.afterCursor]
+				curDir = row.dir
+				if !row.isFolder {
+					if op := m.findOp(row.opID); op != nil {
+						curDir = planner.DestDir(op.To)
+					}
+				}
+			}
+			for _, g := range groups {
+				m.collapsed[g.Dir] = !anyCollapsed
+			}
+			m.rebuildAfterRows()
+			if curDir != "" {
+				m.selectFolderRow(curDir)
+			}
+			m.adjustScroll()
+		}
+		return m, nil
+
 	case " ":
 		if m.focus == paneAfter && len(m.afterRows) > 0 {
 			row := m.afterRows[m.afterCursor]
@@ -172,11 +203,13 @@ func (m Model) handleReviewKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			} else {
 				planner.ToggleOperation(m.plan, m.scan, row.opID, m.opts.PlanOpts)
 			}
+			m.rebuildOpIndexes()
 			m.statusMsg = ""
 		} else if m.focus == paneBefore && m.scan != nil && len(m.scan.Entries) > 0 {
 			rel := m.scan.Entries[m.beforeCursor].RelPath
 			if op := m.findOpByFrom(rel); op != nil {
 				planner.ToggleOperation(m.plan, m.scan, op.ID, m.opts.PlanOpts)
+				m.rebuildOpIndexes()
 				m.statusMsg = ""
 			}
 		}
@@ -184,6 +217,7 @@ func (m Model) handleReviewKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 	case "a":
 		planner.ToggleAll(m.plan, m.scan, m.opts.PlanOpts)
+		m.rebuildOpIndexes()
 		m.statusMsg = ""
 		return m, nil
 
@@ -224,7 +258,7 @@ func (m Model) handleReviewKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.mode = modeEditFile
 		m.editOpID = op.ID
 		m.editLiveErr = ""
-		if m.opts.PlanOpts.AllowRename {
+		if planner.AllowFileRename(op.From, m.opts.PlanOpts) {
 			m.input.Placeholder = "destination relative path (e.g. docs/report.pdf)"
 			m.input.SetValue(displayNFC(op.To))
 		} else {
@@ -346,6 +380,8 @@ func (m Model) handleReplanInputKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			Scan:        m.scan,
 			Prompt:      instr,
 			AllowRename: m.opts.PlanOpts.AllowRename,
+			SmartRename: m.opts.PlanOpts.SmartRename,
+			DeepHints:   m.activeDeepHints(),
 			CurrentPlan: m.plan,
 		})
 		m.mode = modeReplanConfirm
@@ -391,17 +427,28 @@ func (m *Model) rebuildOpIndexes() {
 		m.opByID = nil
 		m.opByFrom = nil
 		m.folderCounts = nil
+		m.folderStaged = nil
+		m.folderRenamed = nil
 		return
 	}
 	n := len(m.plan.Operations)
 	m.opByID = make(map[string]*planner.Operation, n)
 	m.opByFrom = make(map[string]*planner.Operation, n)
 	m.folderCounts = make(map[string]int)
+	m.folderStaged = make(map[string]int)
+	m.folderRenamed = make(map[string]int)
 	for i := range m.plan.Operations {
 		op := &m.plan.Operations[i]
 		m.opByID[op.ID] = op
 		m.opByFrom[op.From] = op
-		m.folderCounts[planner.DestDir(op.To)]++
+		dir := planner.DestDir(op.To)
+		m.folderCounts[dir]++
+		if op.Selected && op.Status == planner.StatusValid {
+			m.folderStaged[dir]++
+			if planner.IsRenamed(*op) {
+				m.folderRenamed[dir]++
+			}
+		}
 	}
 }
 
@@ -574,6 +621,9 @@ func (m Model) viewReview() string {
 		stagedValid,
 		totalActionable,
 	)
+	if renamed := m.plan.RenamedCount(); renamed > 0 {
+		header += "  ·  " + m.theme.renameBadge.Render(fmt.Sprintf("%d renamed", renamed))
+	}
 	if stagedBlocked > 0 {
 		header += "  ·  " + m.theme.conflictBadge.Render(fmt.Sprintf("%d conflict(s)", stagedBlocked))
 	}
@@ -624,7 +674,7 @@ func (m Model) viewReview() string {
 		b.WriteString(lipgloss.NewStyle().MarginLeft(2).Render(box) + "\n")
 	}
 
-	// Strategy & reason lines for currently active option and focused item.
+	// Strategy & fixed 1-line context detail (prevents vertical jitter between folder & file rows).
 	if m.plan.Summary != "" {
 		stratLabel := m.plan.Title
 		if len(m.plans) > 1 {
@@ -632,15 +682,14 @@ func (m Model) viewReview() string {
 		}
 		b.WriteString("  " + m.theme.meta.Render(truncateStr(fmt.Sprintf("strategy [%s]: %s", stratLabel, m.plan.Summary), max(30, m.width-4))) + "\n")
 	}
-	if reason := m.currentReasonLine(); reason != "" && reason != m.plan.Summary {
-		b.WriteString("  " + m.theme.meta.Render("reason: "+truncateStr(reason, max(30, m.width-12))) + "\n")
-	}
+	detailLine := m.currentDetailLine()
+	b.WriteString("  " + m.theme.meta.Render(truncateStr(detailLine, max(30, m.width-4))) + "\n")
 
 	// Inline editor / refinement confirmation box.
 	switch m.mode {
 	case modeEditFile:
 		label := "Edit destination folder"
-		if m.opts.PlanOpts.AllowRename {
+		if op := m.findOp(m.editOpID); op != nil && planner.AllowFileRename(op.From, m.opts.PlanOpts) {
 			label = "Edit destination path"
 		}
 		var eb strings.Builder
@@ -683,9 +732,18 @@ func (m Model) viewReview() string {
 	if m.launchedFromHome {
 		exitHint = "[esc] menu  [q] quit"
 	}
-	help := "[↑/↓] move  [space] toggle  [e] edit  [r] re-plan  [c] fold  [a] all  [tab] pane  [enter] apply  " + exitHint
+	help := "[↑/↓] move  [space] toggle  [e] edit  [r] re-plan  [c/C] fold  [a] all  [tab] pane  [enter] apply  " + exitHint
 	if len(m.plans) > 1 {
-		help = fmt.Sprintf("[←/→] plan (%d/%d)  [↑/↓] move  [space] toggle  [e] edit  [r] re-plan  [c] fold  [tab] pane  [enter] apply  %s", m.activePlanIdx+1, len(m.plans), exitHint)
+		full := fmt.Sprintf("[←/→] plan (%d/%d)  [↑/↓] move  [space] toggle  [e] edit  [r] re-plan  [c/C] fold  [tab] pane  [enter] apply  %s", m.activePlanIdx+1, len(m.plans), exitHint)
+		if lipgloss.Width(full) <= max(30, m.width-4) {
+			help = full
+		} else {
+			compactExit := "[q] quit"
+			if m.launchedFromHome {
+				compactExit = "[esc] menu [q] quit"
+			}
+			help = fmt.Sprintf("[←/→] plan (%d/%d) [↑/↓] move [space] toggle [e] edit [r] re-plan [c/C] fold [tab] pane [enter] apply %s", m.activePlanIdx+1, len(m.plans), compactExit)
+		}
 	}
 	if m.mode == modeEditFile || m.mode == modeEditFolder || m.mode == modeReplanInput {
 		help = "[enter] confirm  [esc] cancel"
@@ -707,31 +765,66 @@ func (m Model) renderBeforePane(innerW int, vis int) string {
 	for i := start; i < end; i++ {
 		e := m.scan.Entries[i]
 		sizeStr := formatBytes(e.SizeBytes)
+		isCur := i == m.beforeCursor
+		isActiveCur := isCur && m.focus == paneBefore
 		prefix := "  "
-		if i == m.beforeCursor {
+		if isActiveCur {
 			prefix = "▸ "
+		} else if isCur {
+			prefix = "› "
 		}
 
 		op := m.findOpByFrom(e.RelPath)
-		marker := " "
+		markerPlain := " "
+		markerStyled := " "
 		if op != nil && op.Selected && op.Status == planner.StatusValid {
-			marker = "→"
+			if planner.IsRenamed(*op) {
+				markerPlain = "✎"
+				st := m.theme.renameMarker
+				if isActiveCur {
+					st = st.Background(m.theme.highlightBg)
+				}
+				markerStyled = st.Render(markerPlain)
+			} else {
+				markerPlain = "→"
+				markerStyled = markerPlain
+				if isActiveCur {
+					markerStyled = m.theme.cursorRow.Render(markerPlain)
+				}
+			}
 		} else if op != nil && (op.Status == planner.StatusConflict || op.Status == planner.StatusInvalid) {
-			marker = "!"
+			markerPlain = "!"
+			st := m.theme.conflictBadge
+			if isActiveCur {
+				st = st.Background(m.theme.highlightBg)
+			}
+			markerStyled = st.Render(markerPlain)
+		} else if isActiveCur {
+			markerStyled = m.theme.cursorRow.Render(markerPlain)
 		}
 
-		nameMax := max(8, innerW-lipgloss.Width(prefix)-lipgloss.Width(marker)-1-lipgloss.Width(sizeStr)-2)
+		nameMax := max(8, innerW-lipgloss.Width(prefix)-lipgloss.Width(markerPlain)-1-lipgloss.Width(sizeStr)-2)
 		name := truncateStr(e.RelPath, nameMax)
-		leftPart := fmt.Sprintf("%s%s %s", prefix, marker, name)
-		pad := max(1, innerW-lipgloss.Width(leftPart)-lipgloss.Width(sizeStr))
-		line := leftPart + strings.Repeat(" ", pad) + m.theme.dimText.Render(sizeStr)
-		if lipgloss.Width(line) > innerW {
-			line = truncateStr(leftPart, max(4, innerW-lipgloss.Width(sizeStr)-1)) + " " + m.theme.dimText.Render(sizeStr)
+		plainLeftW := lipgloss.Width(prefix) + lipgloss.Width(markerPlain) + 1 + lipgloss.Width(name)
+		pad := max(1, innerW-plainLeftW-lipgloss.Width(sizeStr))
+		if plainLeftW+pad+lipgloss.Width(sizeStr) > innerW {
+			name = truncateStr(e.RelPath, max(4, innerW-lipgloss.Width(prefix)-lipgloss.Width(markerPlain)-1-lipgloss.Width(sizeStr)-1))
+			plainLeftW = lipgloss.Width(prefix) + lipgloss.Width(markerPlain) + 1 + lipgloss.Width(name)
+			pad = max(1, innerW-plainLeftW-lipgloss.Width(sizeStr))
 		}
-		if i == m.beforeCursor {
-			line = m.theme.cursorRow.Width(innerW).MaxWidth(innerW).Render(line)
+
+		if isActiveCur {
+			sizeStyled := m.theme.dimText.Background(m.theme.highlightBg).Render(sizeStr)
+			line := m.theme.cursorRow.Render(prefix) + markerStyled + m.theme.cursorRow.Render(" "+name+strings.Repeat(" ", pad)) + sizeStyled
+			lines = append(lines, m.theme.cursorRow.Width(innerW).MaxWidth(innerW).Render(line))
+		} else {
+			prefixStyled := prefix
+			if isCur {
+				prefixStyled = m.theme.dimText.Render(prefix)
+			}
+			line := prefixStyled + markerStyled + " " + name + strings.Repeat(" ", pad) + m.theme.dimText.Render(sizeStr)
+			lines = append(lines, line)
 		}
-		lines = append(lines, line)
 	}
 	for len(lines) < vis+1 {
 		lines = append(lines, "")
@@ -794,9 +887,12 @@ func (m Model) renderAfterPane(innerW int, vis int) string {
 	for i := start; i < end; i++ {
 		row := m.afterRows[i]
 		isCur := i == m.afterCursor
+		isActiveCur := isCur && m.focus == paneAfter
 		prefix := "  "
-		if isCur {
+		if isActiveCur {
 			prefix = "▸ "
+		} else if isCur {
+			prefix = "› "
 		}
 
 		var line string
@@ -810,25 +906,50 @@ func (m Model) renderAfterPane(innerW int, vis int) string {
 				label = "./ (root)"
 			}
 			count := m.countFolderOps(row.dir)
-			raw := fmt.Sprintf("%s%s %s (%d)", prefix, caret, label, count)
-			line = m.theme.folderRow.Render(truncateStr(raw, innerW))
+			renCount := m.countFolderRenamed(row.dir)
+
+			rowStyle := m.theme.folderRow
+			renStyle := m.theme.renameBadge
+			if isActiveCur {
+				rowStyle = rowStyle.Background(m.theme.highlightBg)
+				renStyle = renStyle.Background(m.theme.highlightBg)
+			}
+
+			if renCount > 0 {
+				suffixPlain := fmt.Sprintf(" (%d · %d renamed)", count, renCount)
+				headPlain := fmt.Sprintf("%s%s %s", prefix, caret, label)
+				if lipgloss.Width(headPlain)+lipgloss.Width(suffixPlain) <= innerW {
+					leftTxt := fmt.Sprintf("%s%s %s (%d · ", prefix, caret, label, count)
+					renTxt := fmt.Sprintf("%d renamed", renCount)
+					line = rowStyle.Render(leftTxt) + renStyle.Render(renTxt) + rowStyle.Render(")")
+				} else {
+					raw := fmt.Sprintf("%s%s %s (%d · %d renamed)", prefix, caret, label, count, renCount)
+					line = rowStyle.Render(truncateStr(raw, innerW))
+				}
+			} else {
+				raw := fmt.Sprintf("%s%s %s (%d)", prefix, caret, label, count)
+				line = rowStyle.Render(truncateStr(raw, innerW))
+			}
 		} else {
 			op := m.findOp(row.opID)
 			if op == nil {
 				continue
 			}
-			check := m.theme.unstagedCheck.Render("[ ]")
-			if op.Status == planner.StatusConflict || op.Status == planner.StatusInvalid {
-				check = m.theme.conflictBadge.Render("[!]")
-			} else if op.Status == planner.StatusNoOp {
-				check = m.theme.noopText.Render("[·]")
-			} else if op.Selected {
-				check = m.theme.stagedCheck.Render("[x]")
+
+			withCurBg := func(st lipgloss.Style) lipgloss.Style {
+				if isActiveCur {
+					return st.Background(m.theme.highlightBg)
+				}
+				return st
 			}
 
-			displayName := displayNFC(path.Base(op.To))
-			if (m.opts.PlanOpts.AllowRename || m.opts.PlanOpts.SmartRename) && displayNFC(path.Base(op.From)) != displayName {
-				displayName = fmt.Sprintf("%s → %s", displayNFC(path.Base(op.From)), displayName)
+			check := withCurBg(m.theme.unstagedCheck).Render("[ ]")
+			if op.Status == planner.StatusConflict || op.Status == planner.StatusInvalid {
+				check = withCurBg(m.theme.conflictBadge).Render("[!]")
+			} else if op.Status == planner.StatusNoOp {
+				check = withCurBg(m.theme.noopText).Render("[·]")
+			} else if op.Selected {
+				check = withCurBg(m.theme.stagedCheck).Render("[x]")
 			}
 
 			var badgeRaw string
@@ -836,16 +957,16 @@ func (m Model) renderAfterPane(innerW int, vis int) string {
 			switch {
 			case op.Status == planner.StatusConflict || op.Status == planner.StatusInvalid:
 				badgeRaw = " (" + displayNFC(op.Warning) + ")"
-				badgeStyled = " " + m.theme.conflictBadge.Render("("+displayNFC(op.Warning)+")")
+				badgeStyled = " " + withCurBg(m.theme.conflictBadge).Render("("+displayNFC(op.Warning)+")")
 			case op.Status == planner.StatusNoOp:
 				badgeRaw = " (unchanged)"
-				badgeStyled = " " + m.theme.noopText.Render("(unchanged)")
+				badgeStyled = " " + withCurBg(m.theme.noopText).Render("(unchanged)")
 			case !op.Selected:
 				badgeRaw = " (skipped)"
-				badgeStyled = " " + m.theme.dimText.Render("(skipped)")
+				badgeStyled = " " + withCurBg(m.theme.dimText).Render("(skipped)")
 			case op.UserEdited:
 				badgeRaw = " [edited]"
-				badgeStyled = " " + m.theme.editedBadge.Render("[edited]")
+				badgeStyled = " " + withCurBg(m.theme.editedBadge).Render("[edited]")
 			}
 
 			fixedW := lipgloss.Width(prefix) + 6 + lipgloss.Width(badgeRaw)
@@ -854,10 +975,35 @@ func (m Model) renderAfterPane(innerW int, vis int) string {
 				fixedW = lipgloss.Width(prefix) + 6
 			}
 			nameBudget := max(4, innerW-fixedW)
-			line = fmt.Sprintf("%s  %s %s%s", prefix, check, truncateStr(displayName, nameBudget), badgeStyled)
+
+			oldBase := displayNFC(path.Base(op.From))
+			newBase := displayNFC(path.Base(op.To))
+			isRenamed := (m.opts.PlanOpts.AllowRename || m.opts.PlanOpts.SmartRename) && oldBase != newBase
+
+			var nameRendered string
+			if isRenamed {
+				nameRendered = m.renderRenamedFilename(oldBase, newBase, nameBudget, isActiveCur)
+			} else {
+				plain := truncateStr(newBase, nameBudget)
+				if isActiveCur {
+					nameRendered = m.theme.cursorRow.Render(plain)
+				} else {
+					nameRendered = plain
+				}
+			}
+
+			if isActiveCur {
+				line = m.theme.cursorRow.Render(prefix+"  ") + check + m.theme.cursorRow.Render(" ") + nameRendered + badgeStyled
+			} else {
+				prefixStyled := prefix
+				if isCur {
+					prefixStyled = m.theme.dimText.Render(prefix)
+				}
+				line = prefixStyled + "  " + check + " " + nameRendered + badgeStyled
+			}
 		}
 
-		if isCur {
+		if isActiveCur {
 			line = m.theme.cursorRow.Width(innerW).MaxWidth(innerW).Render(line)
 		}
 		lines = append(lines, line)
@@ -866,6 +1012,40 @@ func (m Model) renderAfterPane(innerW int, vis int) string {
 		lines = append(lines, "")
 	}
 	return strings.Join(lines, "\n")
+}
+
+func (m Model) renderRenamedFilename(oldBase, newBase string, budget int, activeBg bool) string {
+	withBg := func(st lipgloss.Style) lipgloss.Style {
+		if activeBg {
+			return st.Background(m.theme.highlightBg)
+		}
+		return st
+	}
+	arrowPlain := " → "
+	arrowW := lipgloss.Width(arrowPlain)
+	if budget <= arrowW+2 {
+		return withBg(m.theme.renameNew).Render(truncateStr(newBase, budget))
+	}
+	avail := budget - arrowW
+	oldW := lipgloss.Width(oldBase)
+	newW := lipgloss.Width(newBase)
+	if oldW+newW > avail {
+		// Prioritize keeping the new descriptive filename readable.
+		minNew := max(4, avail*62/100)
+		if newW <= minNew {
+			oldBase = truncateStr(oldBase, max(2, avail-newW))
+		} else {
+			maxOld := max(2, avail-minNew)
+			if oldW > maxOld {
+				oldBase = truncateStr(oldBase, maxOld)
+				oldW = lipgloss.Width(oldBase)
+			}
+			newBase = truncateStr(newBase, max(2, avail-oldW))
+		}
+	}
+	return withBg(m.theme.renameOld).Render(oldBase) +
+		withBg(m.theme.renameArrow).Render(arrowPlain) +
+		withBg(m.theme.renameNew).Render(newBase)
 }
 
 func (m Model) countFolderOps(dir string) int {
@@ -881,19 +1061,77 @@ func (m Model) countFolderOps(dir string) int {
 	return n
 }
 
-func (m Model) currentReasonLine() string {
+func (m Model) countFolderStaged(dir string) int {
+	if m.folderStaged != nil {
+		return m.folderStaged[dir]
+	}
+	n := 0
+	for _, op := range m.plan.Operations {
+		if planner.DestDir(op.To) == dir && op.Selected && op.Status == planner.StatusValid {
+			n++
+		}
+	}
+	return n
+}
+
+func (m Model) countFolderRenamed(dir string) int {
+	if m.folderRenamed != nil {
+		return m.folderRenamed[dir]
+	}
+	n := 0
+	for _, op := range m.plan.Operations {
+		if planner.DestDir(op.To) == dir && op.Selected && op.Status == planner.StatusValid && planner.IsRenamed(op) {
+			n++
+		}
+	}
+	return n
+}
+
+func (m Model) currentDetailLine() string {
+	if m.focus == paneBefore && m.scan != nil && m.beforeCursor < len(m.scan.Entries) {
+		rel := m.scan.Entries[m.beforeCursor].RelPath
+		if op := m.findOpByFrom(rel); op != nil {
+			return formatOpDetail(op)
+		}
+		return "file: " + displayNFC(rel)
+	}
 	if len(m.afterRows) == 0 || m.afterCursor >= len(m.afterRows) {
-		return m.plan.Summary
+		return " "
 	}
 	row := m.afterRows[m.afterCursor]
 	if row.isFolder {
-		return m.plan.Summary
+		label := displayNFC(row.dir) + "/"
+		if row.dir == "." {
+			label = "./ (root)"
+		}
+		total := m.countFolderOps(row.dir)
+		staged := m.countFolderStaged(row.dir)
+		renamed := m.countFolderRenamed(row.dir)
+		action := "fold"
+		if m.collapsed[row.dir] {
+			action = "expand"
+		}
+		if renamed > 0 {
+			return fmt.Sprintf("folder [%s]: %d files (%d staged · %d renamed)  —  [c] %s  [e] rename folder", label, total, staged, renamed, action)
+		}
+		return fmt.Sprintf("folder [%s]: %d files (%d staged)  —  [c] %s  [e] rename folder", label, total, staged, action)
 	}
 	if op := m.findOp(row.opID); op != nil {
-		if op.Warning != "" {
-			return fmt.Sprintf("%s (%s)", op.Reason, op.Warning)
-		}
-		return op.Reason
+		return formatOpDetail(op)
 	}
-	return m.plan.Summary
+	return " "
+}
+
+func formatOpDetail(op *planner.Operation) string {
+	reason := strings.TrimSpace(op.Reason)
+	if op.Warning != "" {
+		if reason != "" {
+			return fmt.Sprintf("reason: %s (%s)", reason, op.Warning)
+		}
+		return fmt.Sprintf("status: %s", op.Warning)
+	}
+	if reason != "" {
+		return "reason: " + reason
+	}
+	return fmt.Sprintf("move: %s → %s", displayNFC(op.From), displayNFC(op.To))
 }

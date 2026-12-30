@@ -28,8 +28,18 @@ const (
 // Options controls validation behavior.
 type Options struct {
 	AllowRename     bool
-	SmartRename     bool // Rename only opaque/cryptic filenames (e.g. Safari.pdf, 1202412.pdf) while keeping clear names verbatim.
+	SmartRename     bool // Rename only opaque/unreadable filenames (e.g. Safari.pdf, 1202412.pdf) while keeping clear names verbatim.
 	CaseInsensitive bool
+}
+
+// AllowFileRename reports whether opts permit renaming the file at fromRel.
+func AllowFileRename(fromRel string, opts Options) bool {
+	return opts.AllowRename || (opts.SmartRename && peek.IsOpaqueFilename(fromRel))
+}
+
+// IsRenamed reports whether an operation changes the file's basename (Unicode NFC normalized).
+func IsRenamed(op Operation) bool {
+	return norm.NFC.String(path.Base(op.From)) != norm.NFC.String(path.Base(op.To))
 }
 
 // DefaultOptions returns platform-appropriate planner defaults.
@@ -281,7 +291,7 @@ func BuildPlan(scan *scanner.ScanResult, summary string, prompt string, raw []Ra
 
 		toStr := strings.TrimSpace(r.To)
 		cleanedTo, err := cleanRelativePath(toStr)
-		allowFileRename := opts.AllowRename || (opts.SmartRename && peek.IsOpaqueFilename(entry.RelPath))
+		allowFileRename := AllowFileRename(entry.RelPath, opts)
 		if err == nil && !allowFileRename {
 			origBase := path.Base(entry.RelPath)
 			if path.Base(cleanedTo) != origBase {
@@ -293,18 +303,8 @@ func BuildPlan(scan *scanner.ScanResult, summary string, prompt string, raw []Ra
 				}
 			}
 		} else if err == nil && opts.SmartRename && !opts.AllowRename {
-			// Enforce extension preservation for smart-renamed cryptic files.
-			origExt := path.Ext(entry.RelPath)
-			newBase := path.Base(cleanedTo)
-			if origExt != "" && !strings.EqualFold(path.Ext(newBase), origExt) {
-				newBase = strings.TrimSuffix(newBase, path.Ext(newBase)) + origExt
-				dir := path.Dir(cleanedTo)
-				if dir == "." {
-					cleanedTo = newBase
-				} else {
-					cleanedTo = path.Join(dir, newBase)
-				}
-			}
+			// Enforce extension preservation for smart-renamed unreadable files.
+			cleanedTo = preserveOriginalExt(entry.RelPath, cleanedTo)
 		}
 
 		opIdx++
@@ -384,7 +384,7 @@ func Revalidate(plan *Plan, scan *scanner.ScanResult, opts Options) {
 		}
 		op.To = cleanedTo
 
-		allowFileRename := opts.AllowRename || (opts.SmartRename && peek.IsOpaqueFilename(op.From))
+		allowFileRename := AllowFileRename(op.From, opts)
 		if !allowFileRename && NormalizeKey(path.Base(op.To), false) != NormalizeKey(path.Base(op.From), false) {
 			op.Status = StatusInvalid
 			op.Warning = "renaming files requires --rename"
@@ -442,7 +442,7 @@ func ValidateEditInput(scan *scanner.ScanResult, op Operation, input string, opt
 	origBase := path.Base(op.From)
 
 	var candidate string
-	if !opts.AllowRename {
+	if !AllowFileRename(op.From, opts) {
 		if trimmed == "" || trimmed == "." || trimmed == "/" {
 			candidate = origBase
 		} else {
@@ -457,6 +457,9 @@ func ValidateEditInput(scan *scanner.ScanResult, op Operation, input string, opt
 		if err != nil {
 			return "", err
 		}
+		if opts.SmartRename && !opts.AllowRename {
+			cleaned = preserveOriginalExt(op.From, cleaned)
+		}
 		candidate = cleaned
 	}
 
@@ -464,6 +467,23 @@ func ValidateEditInput(scan *scanner.ScanResult, op Operation, input string, opt
 		return "", err
 	}
 	return candidate, nil
+}
+
+func preserveOriginalExt(fromRel, destRel string) string {
+	origExt := path.Ext(fromRel)
+	if origExt == "" {
+		return destRel
+	}
+	newBase := path.Base(destRel)
+	if strings.EqualFold(path.Ext(newBase), origExt) {
+		return destRel
+	}
+	newBase = strings.TrimSuffix(newBase, path.Ext(newBase)) + origExt
+	dir := path.Dir(destRel)
+	if dir == "." {
+		return newBase
+	}
+	return path.Join(dir, newBase)
 }
 
 // EditDestination applies an inline destination edit to a single operation and revalidates live.
@@ -685,6 +705,17 @@ func (p *Plan) Stats() (stagedValid int, stagedBlocked int, totalActionable int)
 		}
 	}
 	return stagedValid, stagedBlocked, totalActionable
+}
+
+// RenamedCount returns the number of staged valid operations that also rename the filename.
+func (p *Plan) RenamedCount() int {
+	n := 0
+	for _, op := range p.Operations {
+		if op.Selected && op.Status == StatusValid && IsRenamed(op) {
+			n++
+		}
+	}
+	return n
 }
 
 func findOpIndex(plan *Plan, opID string) int {
