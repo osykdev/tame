@@ -266,13 +266,16 @@ func findFoldersToAudit(scan *scanner.ScanResult, ops []planner.RawOperation, cl
 }
 
 func isCatchAllFolderName(dir string) bool {
-	low := strings.ToLower(norm.NFC.String(dir))
+	leaf := strings.ToLower(strings.TrimSpace(norm.NFC.String(path.Base(dir))))
+	if leaf == "" || leaf == "." {
+		return false
+	}
 	catchWords := []string{
-		"기타", "미분류", "확인필요", "생활·기타", "개인 보관", "개인보관", "생활",
-		"misc", "other", "others", "unsorted", "unknown", "general", "uncategorized", "temp", "review",
+		"기타", "미분류", "확인필요", "생활·기타", "개인 보관", "개인보관",
+		"misc", "other", "others", "unsorted", "unknown", "general", "uncategorized", "temp", "etc",
 	}
 	for _, w := range catchWords {
-		if strings.Contains(low, w) {
+		if strings.Contains(leaf, w) {
 			return true
 		}
 	}
@@ -338,11 +341,12 @@ func buildSelfAuditMessages(
 	sys := `You are tame (Self-Audit & Overcrowded Folder Refinement Pass).
 The folders in "flagged_folders" accumulated too many mixed or catch-all files.
 Inspect every file in "files" (using its filename "p", size "s", year "y", and content hint "h" when present) and:
-1. Split distinct subtopics out of catch-all/overcrowded folders into 2-5 crisp, specific folders in "new_folders" (matching the language in "folder_language" and the naming style of "existing_folders" — e.g. keep numbered prefixes if existing_folders are numbered, or clean 2-level "Parent/Subtopic" if existing_folders are nested).
-2. Rescue any obvious outliers (e.g. a quote/receipt PNG stuck in a photos folder, a legal regulation PDF stuck in Misc, a business plan stuck in Personal) into either an existing folder or a new folder.
-3. Only include files in "reassignments" that should move to a better folder (or get renamed if "rn": true). Leave files that already belong in "cur" unchanged.
-4. NEVER use "..", absolute paths, ".git", ".DS_Store", or macOS bundle names.
-5. Return ONLY JSON: {"new_folders":[{"name":"...","desc":"short English desc"}],"reassignments":[{"id":0,"folder":"..."}]}`
+1. Split distinct subtopics out of catch-all/overcrowded folders into 2-4 crisp, MUTUALLY EXCLUSIVE folders in "new_folders" (matching the language in "folder_language" and the naming style of "existing_folders" — e.g. keep numbered prefixes if existing_folders are numbered, or clean 2-level "Parent/Subtopic" if existing_folders are nested).
+2. NO OVERLAPPING OR MICRO-SPLIT SIBLINGS: NEVER create multiple sibling folders that repeat the same core topic keyword or overlap conceptually (e.g. NEVER split into "생활/금융·계좌", "생활/금융·대출", and "생활/금융·주거" — keep orthogonal buckets like "생활/금융·세무" and "생활/주거·부동산" instead). Avoid tiny 2-3 file fragments when a cleaner shared folder fits.
+3. Rescue any obvious outliers (e.g. a quote/receipt PNG stuck in a photos folder, a legal regulation PDF stuck in Misc, a business plan stuck in Personal) into either an existing folder or a new folder.
+4. When splitting a catch-all folder ("기타", "미분류", "Misc", etc.), move ALL files into proper topic folders so no 2-3 stragglers remain behind in a half-empty catch-all folder. Otherwise only include files in "reassignments" that should move to a better folder (or get renamed if "rn": true).
+5. NEVER use "..", absolute paths, ".git", ".DS_Store", or macOS bundle names.
+6. Return ONLY JSON: {"new_folders":[{"name":"...","desc":"short English desc"}],"reassignments":[{"id":0,"folder":"..."}]}`
 
 	userBytes, _ := json.Marshal(payload)
 	return []chatMessage{

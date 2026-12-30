@@ -1017,9 +1017,10 @@ func buildUnifiedStage1Messages(
 - DEEP CONTENT HINTS ("h"): When field "h" is present on a file, TRUST "h" over generic or numeric filenames (e.g. "Safari.pdf", "1.pdf", "120241218.pdf", "archive.zip") to classify the file accurately by its true subject! Also use "image (non-camera/graphic)" vs "camera photo" to separate quotes/banners/screenshots from real photos.`
 	}
 
-	granularityRule := fmt.Sprintf(`- NATURAL GRANULARITY (NO ARTIFICIAL FLOOR, UP TO %d FOLDERS):
+	granularityRule := fmt.Sprintf(`- NATURAL GRANULARITY & MUTUALLY EXCLUSIVE FOLDERS (NO ARTIFICIAL FLOOR, UP TO %d FOLDERS):
    * Do NOT force a minimum folder count — if 400 files are genuinely homogeneous (e.g. camera photos), keep them in 1 folder and NEVER invent artificial splits like "Photos_1", "Photos_2".
-   * Conversely, when many genuinely distinct topics exist, use up to %d specific folders (or clean 2-level "Parent/Subtopic" paths such as "교육/시험·평가", "교육/학급·세특", "주거·금융/임대차", "주거·금융/세금·청구서") instead of cramming 40-80 mixed documents into a few vague catch-all buckets.`, maxFolders, maxFolders) + deepPeekRule
+   * Conversely, when many genuinely distinct topics exist, use up to %d specific folders (or clean 2-level "Parent/Subtopic" paths such as "교육/시험·평가", "교육/학급·세특", "생활/금융·세무", "생활/주거·부동산") instead of cramming 40-80 mixed documents into a few vague catch-all buckets.
+   * MUTUALLY EXCLUSIVE SIBLINGS: Under the same parent folder, NEVER create multiple overlapping sibling folders that repeat the same core topic keyword (e.g. NEVER create "생활/금융·계좌", "생활/금융·대출", and "생활/금융·주거" side by side — consolidate into clean orthogonal folders like "생활/금융·세무" and "생활/주거·부동산").`, maxFolders, maxFolders) + deepPeekRule
 
 	existingDirRule := ""
 	if !req.IgnoreExistingDirs && (len(existingProfiles) > 0 || len(existingDirs) > 0) {
