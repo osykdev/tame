@@ -30,13 +30,14 @@ type PlanProgress struct {
 
 // PlanRequest holds all metadata and instructions sent to the LLM provider.
 type PlanRequest struct {
-	Scan        *scanner.ScanResult
-	Prompt      string
-	AllowRename bool
-	SmartRename bool              // Allow renaming only opaque/cryptic filenames (e.g. Safari.pdf, 1.pdf).
-	DeepHints   map[string]string // Optional PII-redacted local content/metadata snippets keyed by RelPath.
-	CurrentPlan *planner.Plan     // Non-nil when refining an existing plan (TUI `r`).
-	OnProgress  func(PlanProgress)
+	Scan               *scanner.ScanResult
+	Prompt             string
+	AllowRename        bool
+	SmartRename        bool              // Allow renaming only opaque/unreadable filenames (e.g. Safari.pdf, 1.pdf).
+	IgnoreExistingDirs bool              // When true, ignore existing folders and design completely fresh structures.
+	DeepHints          map[string]string // Optional PII-redacted local content/metadata snippets keyed by RelPath.
+	CurrentPlan        *planner.Plan     // Non-nil when refining an existing plan (TUI `r`).
+	OnProgress         func(PlanProgress)
 }
 
 // InlineClassifyThreshold is the maximum number of remaining unique files (after Step 0

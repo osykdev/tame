@@ -75,11 +75,12 @@ type Options struct {
 	NewProvider   func(cfg *config.Config) llm.Provider
 	ListModels    func(ctx context.Context, providerID, baseURL, apiKey string) ([]llm.ModelInfo, error)
 	CheckUpdate   func(ctx context.Context, bypassCache bool) (*updater.CheckResult, error)
-	TargetPath    string
-	ScanOpts      scanner.Options
-	PlanOpts      planner.Options
-	DeepPeek      bool
-	Prompt        string
+	TargetPath         string
+	ScanOpts           scanner.Options
+	PlanOpts           planner.Options
+	DeepPeek           bool
+	IgnoreExistingDirs bool
+	Prompt             string
 	Provider      llm.Provider
 	EndpointLabel string
 	Store         *history.Store
@@ -146,6 +147,8 @@ type Model struct {
 	opaqueSamples    []string
 	deepPeek         bool
 	deepHints        map[string]string
+	reuseExisting    bool
+	existingDirSet   map[string]bool
 	plans            []*planner.Plan
 	activePlanIdx    int
 	plan             *planner.Plan
@@ -230,6 +233,7 @@ func NewModel(opts Options) Model {
 		focus:           paneAfter,
 		mode:            modeNormal,
 		deepPeek:        opts.DeepPeek,
+		reuseExisting:   !opts.IgnoreExistingDirs,
 		collapsedByPlan: make(map[int]map[string]bool),
 		collapsed:       make(map[string]bool),
 		savedRenameBase: make(map[string]string),
@@ -373,21 +377,23 @@ func (m *Model) refreshPreflightEstimate() {
 		m.deepHints = peek.ExtractBatch(m.scan)
 	}
 	m.estimatedTokens = m.opts.Provider.EstimateTokens(llm.PlanRequest{
-		Scan:        m.scan,
-		Prompt:      m.opts.Prompt,
-		AllowRename: m.opts.PlanOpts.AllowRename,
-		SmartRename: m.opts.PlanOpts.SmartRename,
-		DeepHints:   m.activeDeepHints(),
+		Scan:               m.scan,
+		Prompt:             m.opts.Prompt,
+		AllowRename:        m.opts.PlanOpts.AllowRename,
+		SmartRename:        m.opts.PlanOpts.SmartRename,
+		IgnoreExistingDirs: !m.reuseExisting,
+		DeepHints:          m.activeDeepHints(),
 	})
 }
 
 func (m Model) planCmdWithContext(ctx context.Context, reqID int, prompt string, isRefine bool, progressCh chan llm.PlanProgress) tea.Cmd {
 	req := llm.PlanRequest{
-		Scan:        m.scan,
-		Prompt:      prompt,
-		AllowRename: m.opts.PlanOpts.AllowRename,
-		SmartRename: m.opts.PlanOpts.SmartRename,
-		DeepHints:   m.activeDeepHints(),
+		Scan:               m.scan,
+		Prompt:             prompt,
+		AllowRename:        m.opts.PlanOpts.AllowRename,
+		SmartRename:        m.opts.PlanOpts.SmartRename,
+		IgnoreExistingDirs: !m.reuseExisting,
+		DeepHints:          m.activeDeepHints(),
 	}
 	if isRefine {
 		req.CurrentPlan = m.plan
@@ -552,6 +558,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.opaqueCount = peek.CountOpaqueFiles(m.scan)
 		m.opaqueSamples = peek.SampleOpaqueFilenames(m.scan, 3)
 		m.deepHints = nil
+		m.rebuildExistingDirSet()
 		m.refreshPreflightEstimate()
 		m.state = StatePreflight
 		return m, nil
@@ -802,6 +809,12 @@ func (m Model) handlePreflightKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		m.refreshPreflightEstimate()
 		return m, nil
+	case "e":
+		if m.scan != nil && len(m.scan.ReusableDirProfiles()) > 0 {
+			m.reuseExisting = !m.reuseExisting
+			m.refreshPreflightEstimate()
+		}
+		return m, nil
 	case "p":
 		m.editingPreflight = true
 		m.input.Placeholder = "e.g. group by project and year"
@@ -866,6 +879,7 @@ func (m *Model) resetToHome() {
 	m.opaqueCount = 0
 	m.opaqueSamples = nil
 	m.deepHints = nil
+	m.existingDirSet = nil
 	m.plans = nil
 	m.activePlanIdx = 0
 	m.plan = nil
@@ -999,8 +1013,25 @@ func (m Model) viewPreflight() string {
 		divider,
 		optRow("d", "Deep Peek", peekStatePlain, peekStateStyled, peekDetail),
 		optRow("n", "Smart Rename", renStatePlain, renStateStyled, renDetail),
-		optRow("p", "Instruction", instrStatePlain, instrStateStyled, instrDetail),
 	}
+	if reusable := m.scan.ReusableDirProfiles(); len(reusable) > 0 {
+		var exStatePlain, exStateStyled, exDetail string
+		if m.reuseExisting {
+			exStatePlain = "ON"
+			exStateStyled = m.theme.statusOK.Render("ON")
+			if m.scan.ExistingConvention != nil {
+				exDetail = truncateStr(fmt.Sprintf("reuse %d folders · %s", len(reusable), m.scan.ExistingConvention.Summary), detailBudget)
+			} else {
+				exDetail = truncateStr(fmt.Sprintf("selectively reuse %d folders (depth 1–2)", len(reusable)), detailBudget)
+			}
+		} else {
+			exStatePlain = "OFF"
+			exStateStyled = m.theme.dimText.Render("OFF")
+			exDetail = m.theme.dimText.Render(truncateStr("ignore existing · create fresh folders", detailBudget))
+		}
+		lines = append(lines, optRow("e", "Existing Dirs", exStatePlain, exStateStyled, exDetail))
+	}
+	lines = append(lines, optRow("p", "Instruction", instrStatePlain, instrStateStyled, instrDetail))
 
 	box := m.theme.activeBorder.Width(boxW).Render(strings.Join(lines, "\n"))
 	b.WriteString(lipgloss.NewStyle().MarginLeft(2).Render(box) + "\n\n")
@@ -1092,6 +1123,29 @@ func (m Model) viewError() string {
 	b.WriteString(lipgloss.NewStyle().MarginLeft(2).Render(box) + "\n\n")
 	b.WriteString("  " + m.theme.helpBar.Render(exitHint) + "\n")
 	return b.String()
+}
+
+func (m *Model) rebuildExistingDirSet() {
+	m.existingDirSet = make(map[string]bool)
+	if m.scan == nil {
+		return
+	}
+	ci := m.opts.PlanOpts.CaseInsensitive
+	for _, p := range m.scan.ReusableDirProfiles() {
+		m.existingDirSet[planner.NormalizeKey(p.RelPath, ci)] = true
+	}
+	if len(m.existingDirSet) == 0 {
+		for _, d := range m.scan.ExistingDirs {
+			m.existingDirSet[planner.NormalizeKey(d, ci)] = true
+		}
+	}
+}
+
+func (m Model) isExistingDir(dir string) bool {
+	if dir == "" || dir == "." || len(m.existingDirSet) == 0 {
+		return false
+	}
+	return m.existingDirSet[planner.NormalizeKey(dir, m.opts.PlanOpts.CaseInsensitive)]
 }
 
 // State returns the current TUI state (exported for testing).

@@ -1067,3 +1067,71 @@ func TestFolderPickerRecentsAndTabAutocomplete(t *testing.T) {
 		t.Fatalf("expected unique Tab completion to %s/, got comp=%q matches=%v", alphaDir, comp, matches)
 	}
 }
+
+func TestExistingDirsPreflightToggleAndReviewExistingBadge(t *testing.T) {
+	root := t.TempDir()
+	_ = os.MkdirAll(filepath.Join(root, "01_WORK"), 0o755)
+	_ = os.MkdirAll(filepath.Join(root, "02_FINANCE", "Receipts"), 0o755)
+	_ = os.MkdirAll(filepath.Join(root, "03_PHOTO"), 0o755)
+	_ = os.WriteFile(filepath.Join(root, "02_FINANCE", "Receipts", "old_receipt.pdf"), []byte("x"), 0o644)
+	_ = os.WriteFile(filepath.Join(root, "new_receipt.pdf"), []byte("x"), 0o644)
+	_ = os.WriteFile(filepath.Join(root, "health_checkup.pdf"), []byte("x"), 0o644)
+
+	prov := &fakeProvider{
+		resp: &llm.PlanResponse{
+			Options: []llm.PlanOption{
+				{
+					Title:   "Match Existing",
+					Summary: "Reuses existing folders and inherits 01_UPPERCASE naming",
+					Operations: []planner.RawOperation{
+						{From: "new_receipt.pdf", To: "02_FINANCE/Receipts/new_receipt.pdf", Reason: "existing receipts folder"},
+						{From: "health_checkup.pdf", To: "04_HEALTH/health_checkup.pdf", Reason: "new folder matching convention"},
+					},
+				},
+			},
+		},
+	}
+
+	m := NewModel(Options{
+		TargetPath:    root,
+		ScanOpts:      scanner.Options{},
+		PlanOpts:      planner.DefaultOptions(),
+		Provider:      prov,
+		EndpointLabel: "openai/gpt-6-luna",
+		Store:         history.NewStore(t.TempDir()),
+	})
+	next, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
+	m = next.(Model)
+	next, _ = m.Update(m.scanCmd()())
+	m = next.(Model)
+
+	// Preflight should show [e] Existing Dirs ON with detected 04_ convention
+	pfView := m.View()
+	if !strings.Contains(pfView, "Existing Dirs") || !strings.Contains(pfView, "04_") {
+		t.Fatalf("expected Existing Dirs row with detected next prefix 04_ in Preflight:\n%s", pfView)
+	}
+	// Toggle [e] OFF and back ON
+	next, _ = m.Update(keyMsg("e"))
+	m = next.(Model)
+	if m.reuseExisting {
+		t.Fatal("expected 'e' in Preflight to toggle reuseExisting OFF")
+	}
+	next, _ = m.Update(keyMsg("e"))
+	m = next.(Model)
+	if !m.reuseExisting {
+		t.Fatal("expected second 'e' in Preflight to toggle reuseExisting ON")
+	}
+
+	// Proceed to Review -> existing folders must show [existing], new folder 04_HEALTH must NOT
+	next, _ = m.Update(keyMsg("enter"))
+	m = next.(Model)
+	next, _ = m.Update(m.planCmd("", false)())
+	m = next.(Model)
+	revView := m.View()
+	if !strings.Contains(revView, "02_FINANCE/") || !strings.Contains(revView, "[existing]") {
+		t.Fatalf("expected [existing] badge on reused folders in After tree:\n%s", revView)
+	}
+	if strings.Contains(revView, "04_HEALTH/ (1) [existing]") {
+		t.Fatalf("new folder 04_HEALTH/ should NOT have [existing] badge:\n%s", revView)
+	}
+}

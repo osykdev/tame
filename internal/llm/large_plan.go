@@ -866,19 +866,28 @@ func buildUnifiedStage1Messages(
 		Rename    bool   `json:"rn,omitempty"`
 		CurFolder string `json:"cur_folder,omitempty"`
 	}
+	type existingDirPayload struct {
+		Path    string   `json:"path"`
+		Files   int      `json:"files"`
+		Samples []string `json:"samples,omitempty"`
+		Exts    []string `json:"exts,omitempty"`
+		Generic bool     `json:"generic,omitempty"`
+	}
 	type stage1Payload struct {
-		FolderLanguage        string              `json:"folder_language"`
-		TotalFiles            int                 `json:"total_files"`
-		ExistingDirs          []string            `json:"existing_dirs"`
-		ExtCounts             map[string]int      `json:"ext_counts"`
-		YearCounts            map[int]int         `json:"year_counts"`
-		Clusters              []clusterPayload    `json:"clusters"`
-		FastTrackExts         []string            `json:"fast_track_exts,omitempty"`
-		InlineFiles           []inlineFilePayload `json:"inline_files,omitempty"`
-		SampleUniqueFiles     []samplePayload     `json:"sample_unique_files,omitempty"`
-		CurrentFolders        map[string]int      `json:"current_folders,omitempty"`
-		Instruction           string              `json:"instruction,omitempty"`
-		RefinementInstruction string              `json:"refinement_instruction,omitempty"`
+		FolderLanguage        string                    `json:"folder_language"`
+		TotalFiles            int                       `json:"total_files"`
+		ExistingDirs          []string                  `json:"existing_dirs,omitempty"`
+		ExistingDirProfiles   []existingDirPayload      `json:"existing_dir_profiles,omitempty"`
+		ExistingConvention    *scanner.NamingConvention `json:"existing_convention,omitempty"`
+		ExtCounts             map[string]int            `json:"ext_counts"`
+		YearCounts            map[int]int               `json:"year_counts"`
+		Clusters              []clusterPayload          `json:"clusters"`
+		FastTrackExts         []string                  `json:"fast_track_exts,omitempty"`
+		InlineFiles           []inlineFilePayload       `json:"inline_files,omitempty"`
+		SampleUniqueFiles     []samplePayload           `json:"sample_unique_files,omitempty"`
+		CurrentFolders        map[string]int            `json:"current_folders,omitempty"`
+		Instruction           string                    `json:"instruction,omitempty"`
+		RefinementInstruction string                    `json:"refinement_instruction,omitempty"`
 	}
 
 	clusters := make([]clusterPayload, 0, len(sum.Clusters))
@@ -894,19 +903,53 @@ func buildUnifiedStage1Messages(
 		})
 	}
 
-	existingDirs := make([]string, 0, len(req.Scan.ExistingDirs))
-	for _, d := range req.Scan.ExistingDirs {
-		existingDirs = append(existingDirs, norm.NFC.String(d))
+	var existingDirs []string
+	var existingProfiles []existingDirPayload
+	var existingConv *scanner.NamingConvention
+	meaningfulExistingCount := 0
+	if !req.IgnoreExistingDirs {
+		reusable := req.Scan.ReusableDirProfiles()
+		if len(reusable) > 0 {
+			existingProfiles = make([]existingDirPayload, 0, len(reusable))
+			for _, p := range reusable {
+				if !p.IsGeneric {
+					meaningfulExistingCount++
+				}
+				samples := p.SampleFiles
+				if len(samples) > 3 {
+					samples = samples[:3]
+				}
+				existingProfiles = append(existingProfiles, existingDirPayload{
+					Path:    p.RelPath,
+					Files:   p.FileCount,
+					Samples: samples,
+					Exts:    p.TopExts,
+					Generic: p.IsGeneric,
+				})
+			}
+			existingConv = req.Scan.ExistingConvention
+		} else if len(req.Scan.ExistingDirs) > 0 {
+			existingDirs = make([]string, 0, len(req.Scan.ExistingDirs))
+			for _, d := range req.Scan.ExistingDirs {
+				nfc := norm.NFC.String(d)
+				existingDirs = append(existingDirs, nfc)
+				if !scanner.IsGenericDirName(nfc) {
+					meaningfulExistingCount++
+				}
+			}
+		}
 	}
 
 	payload := stage1Payload{
-		FolderLanguage: DetectFolderLanguage(req.Scan),
-		TotalFiles:     sum.TotalFiles,
-		ExistingDirs:   existingDirs,
-		ExtCounts:      topExtCounts(sum.ExtCounts, 15),
-		YearCounts:     sum.YearCounts,
-		Clusters:       clusters,
-		FastTrackExts:  fastExts,
+		FolderLanguage:      DetectFolderLanguage(req.Scan),
+		TotalFiles:          sum.TotalFiles,
+		ExistingDirs:        existingDirs,
+		ExistingDirProfiles: existingProfiles,
+		ExistingConvention:  existingConv,
+		ExtCounts:           topExtCounts(sum.ExtCounts, 15),
+		YearCounts:          sum.YearCounts,
+		Clusters:            clusters,
+		FastTrackExts:       fastExts,
 	}
 
 	inlineMode := len(inlineIndices) > 0
@@ -978,6 +1021,31 @@ func buildUnifiedStage1Messages(
    * Do NOT force a minimum folder count — if 400 files are genuinely homogeneous (e.g. camera photos), keep them in 1 folder and NEVER invent artificial splits like "Photos_1", "Photos_2".
    * Conversely, when many genuinely distinct topics exist, use up to %d specific folders (or clean 2-level "Parent/Subtopic" paths such as "교육/시험·평가", "교육/학급·세특", "주거·금융/임대차", "주거·금융/세금·청구서") instead of cramming 40-80 mixed documents into a few vague catch-all buckets.`, maxFolders, maxFolders) + deepPeekRule
 
+	existingDirRule := ""
+	if !req.IgnoreExistingDirs && (len(existingProfiles) > 0 || len(existingDirs) > 0) {
+		convGuidance := `   * NO UNIFORM NAMING CONVENTION DETECTED: Existing folders are inconsistent or ad-hoc. Do NOT mimic messy or vague names ("새 폴더", "temp", "etc"). Name any newly created folders cleanly in "folder_language".`
+		if existingConv != nil {
+			nextNote := ""
+			if existingConv.NextPrefix != "" {
+				nextNote = fmt.Sprintf(` Start numbering newly created top-level folders from %q onward (e.g. %s...).`, existingConv.NextPrefix, existingConv.NextPrefix)
+			}
+			convGuidance = fmt.Sprintf(`   * EXISTING NAMING CONVENTION DETECTED (%s): For any newly created folders in the existing-aware option, inherit this exact naming convention (style/case/separator/language).%s`, existingConv.Summary, nextNote)
+		}
+		if meaningfulExistingCount >= 2 && !singleOption && req.CurrentPlan == nil {
+			existingDirRule = fmt.Sprintf(`
+- EXISTING DIRECTORY INTELLIGENCE (CRITICAL — %d meaningful existing folders found in "existing_dir_profiles"):
+   * MAKE OPTION 1 titled "Match Existing":
+     1. REUSE FIRST (DEPTH 1 & DEPTH 2): Inspect each folder's "path", "samples", and "exts". Whenever files genuinely fit an existing folder — including an existing depth-2 subfolder like "02_FINANCE/Receipts" — route them directly into that EXACT existing path instead of inventing a duplicate/synonym folder!
+     2. SELECTIVE REUSE ONLY: NEVER force files into unrelated folders or vague placeholder folders ("generic": true, e.g. "새 폴더", "temp", "etc", "misc") unless the existing folder's "samples" prove an exact match. Whenever files do not genuinely belong in any existing folder, create a clean new folder for them.
+     3. %s
+   * MAKE OPTIONS 2 & 3 two distinct alternative organizations (e.g. Nested Tree, Year & Topic, By Purpose, Numbered) so the user can compare "Match Existing" against fresh alternative layouts.`, meaningfulExistingCount, strings.TrimSpace(convGuidance))
+		} else {
+			existingDirRule = fmt.Sprintf(`
+- EXISTING DIRECTORY REUSE: Inspect "existing_dir_profiles" (path, samples, exts). Reuse matching existing depth-1 or depth-2 folders instead of creating synonym duplicates, but NEVER force files into unrelated or generic placeholder folders ("generic": true).
+%s`, convGuidance)
+		}
+	}
+
 	var sys string
 	if req.CurrentPlan != nil {
 		sys = `You are tame, a safe local directory organizer (Refinement Taxonomy & Integer-ID Assignment).
@@ -996,20 +1064,21 @@ Given folder statistics, pattern clusters, and representative unique files, desi
 
 Strict rules:
 1. "title" (1-3 words), "summary", and each folder's "desc" MUST be concise English.
-2. ALL folder "name" values MUST be written in "folder_language".
+2. ALL folder "name" values MUST be written in "folder_language" (unless inheriting an explicit English existing folder convention).
 3. For each folder, provide 1-2 real filenames from the input in "examples".
-4. Never use absolute paths, "..", ".git", ".DS_Store", or macOS bundle names (.app, .pkg, etc.).` + "\n" + granularityRule + `
+4. Never use absolute paths, "..", ".git", ".DS_Store", or macOS bundle names (.app, .pkg, etc.).` + "\n" + granularityRule + existingDirRule + `
 5. Return ONLY JSON: {"options":[{"title":"By Topic","summary":"...","folders":[{"name":"...","desc":"...","examples":["a.pdf"]}],"cluster_assignments":[],"ext_assignments":[],"file_assignments":[]}]}`
 	} else {
 		sys = `You are tame, a safe local directory organizer (Unified Multi-Strategy Taxonomy & Integer-ID Assignment).
-Given folder statistics, repetitive pattern clusters, fast-track extensions (when present), and unique files, design EXACTLY 3 genuinely distinct, non-overlapping organizational strategies tailored specifically to THIS folder's files.
+Given folder statistics, repetitive pattern clusters, fast-track extensions (when present), existing directory profiles (when present), and unique files, design EXACTLY 3 genuinely distinct, non-overlapping organizational strategies tailored specifically to THIS folder's files.
 
 Strict rules:
 1. MANDATORY LANGUAGE RULE:
    - Every option's "title" (1-3 words in English), "summary", and every folder's "desc" MUST be concise English.
-   - ALL folder "name" values MUST be written in the exact language specified by "folder_language" (e.g. natural Korean folder names when "folder_language" is "Korean", NEVER English names like "Education Documents").
+   - ALL folder "name" values MUST be written in the exact language specified by "folder_language" (e.g. natural Korean folder names when "folder_language" is "Korean", NEVER English names like "Education Documents") — EXCEPT when reusing an exact existing directory path or inheriting a detected English "existing_convention" in Option 1 ("Match Existing").
 2. DATA-DRIVEN, ADAPTIVE 3 STRATEGIES (DO NOT HARDCODE THE SAME 3 TITLES EVERY TIME):
-   - Analyze this folder's actual contents (topic diversity, year spread, file formats, personal/work mix) and select the **3 best-fitting, structurally distinct** organizational axes from this palette (or invent a sharper 1-3 word English title that fits the data):
+   - Analyze this folder's actual contents (existing directories, topic diversity, year spread, file formats, personal/work mix) and select the **3 best-fitting, structurally distinct** organizational axes from this palette (or invent a sharper 1-3 word English title that fits the data):
+     * **Match Existing** (` + "`Match Existing`" + `): Reuse matching existing depth-1 & depth-2 folders and inherit any consistent existing naming/numbering convention for new folders (required as Option 1 whenever >= 2 meaningful existing folders are provided).
      * **Nested Tree** (` + "`Nested Tree`" + ` / ` + "`By Hierarchy`" + `): Clean 2-level "Parent/Subtopic" folders separating broad areas into specific leaf folders (ideal when a folder has many mixed topics).
      * **Fine-Grained Topic** (` + "`By Topic`" + ` / ` + "`By Domain`" + `): Flat, specific subject folders separating clear sub-domains cleanly.
      * **Numbered Workflow** (` + "`Numbered`" + ` / ` + "`By Priority`" + `): Zero-padded "01_...", "02_..." workflow/importance folders (never 1 folder per file).
@@ -1017,16 +1086,16 @@ Strict rules:
      * **By Purpose / Actionability** (` + "`By Purpose`" + ` / ` + "`By Role`" + `): Grouped by how files are used (e.g. contracts/records vs active work/templates vs reference guides vs media vs installers).
      * **By Context / Life Area** (` + "`By Context`" + ` / ` + "`Work & Life`" + `): Grouped by life/work sphere (e.g. school/work vs personal/housing/finance vs dev/tools).
      * **By Format & Use** (` + "`By Format`" + `): Grouped by document/media/archive/data/installer roles when formats are highly diverse.
-   - Vary BOTH the grouping axis AND structure/style (e.g. flat vs 2-level nested vs numbered) across the 3 options. NEVER output synonym duplicates that group the same files with renamed folders.
-3. FOLDER GRANULARITY:
-` + granularityRule + `
+   - Vary BOTH the grouping axis AND structure/style (e.g. existing-aligned vs 2-level nested vs chronological/purpose) across the 3 options. NEVER output synonym duplicates that group the same files with renamed folders.
+3. FOLDER GRANULARITY & EXISTING DIRECTORIES:
+` + granularityRule + existingDirRule + `
 4. FEW-SHOT FOLDER GROUNDING:
    - For each folder, include 1-2 real sample filenames from the input in "examples".
 5. ASSIGNMENTS:
    - Assign EVERY cluster_id from "clusters" in "cluster_assignments" and EVERY ext from "fast_track_exts" in "ext_assignments" using 0-based "folder_idx" (or -1 for root).` + inlineRule + `
 6. SAFETY:
    - Never use absolute paths, "..", ".git", ".DS_Store", or macOS bundle names (.app, .pkg, etc.).
-   - Only reuse an existing directory from "existing_dirs" when genuinely matching.
+   - Never target protected code/project directories.
 7. Return ONLY JSON: {"options":[{"title":"Nested Tree","summary":"...","folders":[{"name":"...","desc":"...","examples":["a.pdf"]}],"cluster_assignments":[],"ext_assignments":[],"file_assignments":[]}]}`
 	}
 

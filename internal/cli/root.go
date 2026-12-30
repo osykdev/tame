@@ -90,19 +90,20 @@ func (d Deps) resolveHistoryStore() (*history.Store, error) {
 // NewRootCmd constructs the Cobra root command for tame.
 func NewRootCmd(deps Deps) *cobra.Command {
 	var (
-		prompt        string
-		recursive     bool
-		allowRename   bool
-		smartRename   bool
-		deepPeek      bool
-		includeHidden bool
-		dryRun        bool
-		yes           bool
-		jsonOut       bool
-		optionIdx     int
-		maxFiles      int
-		modelOverride string
-		urlOverride   string
+		prompt          string
+		recursive       bool
+		allowRename     bool
+		smartRename     bool
+		deepPeek        bool
+		noReuseExisting bool
+		includeHidden   bool
+		dryRun          bool
+		yes             bool
+		jsonOut         bool
+		optionIdx       int
+		maxFiles        int
+		modelOverride   string
+		urlOverride     string
 	)
 
 	rootCmd := &cobra.Command{
@@ -159,7 +160,7 @@ Before/After changes interactively, applies moves atomically, and guarantees und
 					return err
 				}
 				provider := deps.NewProvider(cfg)
-				return runHeadless(cmd.Context(), deps, target, prompt, scanOpts, planOpts, deepPeek, cfg, provider, store, dryRun, jsonOut, optionIdx)
+				return runHeadless(cmd.Context(), deps, target, prompt, scanOpts, planOpts, deepPeek, noReuseExisting, cfg, provider, store, dryRun, jsonOut, optionIdx)
 			}
 
 			needsSetup := config.NeedsSetup(cfgPath, cfg)
@@ -186,21 +187,22 @@ Before/After changes interactively, applies moves atomically, and guarantees und
 			}
 
 			finalModel, err := deps.RunTUI(tui.Options{
-				StartMode:     startMode,
-				NeedsSetup:    needsSetup,
-				Version:       deps.Version,
-				ConfigPath:    cfgPath,
-				Config:        cfg,
-				NewProvider:   deps.NewProvider,
-				CheckUpdate:   checkUpdateFn,
-				TargetPath:    target,
-				ScanOpts:      scanOpts,
-				PlanOpts:      planOpts,
-				DeepPeek:      deepPeek,
-				Prompt:        prompt,
-				Provider:      provider,
-				EndpointLabel: cfg.DisplayEndpoint(),
-				Store:         store,
+				StartMode:          startMode,
+				NeedsSetup:         needsSetup,
+				Version:            deps.Version,
+				ConfigPath:         cfgPath,
+				Config:             cfg,
+				NewProvider:        deps.NewProvider,
+				CheckUpdate:        checkUpdateFn,
+				TargetPath:         target,
+				ScanOpts:           scanOpts,
+				PlanOpts:           planOpts,
+				DeepPeek:           deepPeek,
+				IgnoreExistingDirs: noReuseExisting,
+				Prompt:             prompt,
+				Provider:           provider,
+				EndpointLabel:      cfg.DisplayEndpoint(),
+				Store:              store,
 			})
 			if err != nil {
 				return err
@@ -221,6 +223,7 @@ Before/After changes interactively, applies moves atomically, and guarantees und
 	rootCmd.Flags().BoolVar(&allowRename, "rename", false, "Allow renaming all filenames in addition to moving folders")
 	rootCmd.Flags().BoolVar(&smartRename, "smart-rename", false, "Rename only unreadable filenames (e.g. Safari.pdf, 1.pdf) while keeping clear names intact")
 	rootCmd.Flags().BoolVar(&deepPeek, "deep", false, "Locally peek inside unreadable files (PDF/HWP/Office/ZIP/EXIF) with automatic PII redaction")
+	rootCmd.Flags().BoolVar(&noReuseExisting, "no-reuse-existing", false, "Ignore existing directories and organize into completely fresh folders")
 	rootCmd.Flags().BoolVar(&includeHidden, "include-hidden", false, "Include dotfiles (except .git and .DS_Store)")
 	rootCmd.Flags().BoolVar(&dryRun, "dry-run", false, "Print the proposed plan without moving any files")
 	rootCmd.Flags().BoolVar(&yes, "yes", false, "Skip interactive confirmation and apply plan directly")
@@ -249,6 +252,7 @@ func runHeadless(
 	scanOpts scanner.Options,
 	planOpts planner.Options,
 	deepPeek bool,
+	noReuseExisting bool,
 	cfg *config.Config,
 	provider llm.Provider,
 	store *history.Store,
@@ -281,11 +285,12 @@ func runHeadless(
 	}
 
 	req := llm.PlanRequest{
-		Scan:        scan,
-		Prompt:      prompt,
-		AllowRename: planOpts.AllowRename,
-		SmartRename: planOpts.SmartRename,
-		DeepHints:   deepHints,
+		Scan:               scan,
+		Prompt:             prompt,
+		AllowRename:        planOpts.AllowRename,
+		SmartRename:        planOpts.SmartRename,
+		IgnoreExistingDirs: noReuseExisting,
+		DeepHints:          deepHints,
 	}
 	estTokens := provider.EstimateTokens(req)
 	if !jsonOut {

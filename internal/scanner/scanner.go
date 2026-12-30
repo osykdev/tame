@@ -34,13 +34,15 @@ type SkippedEntry struct {
 	Reason  string `json:"reason"`
 }
 
-// ScanResult contains the scanned files, existing reusable top-level directories,
-// and skipped items for a root directory.
+// ScanResult contains the scanned files, existing reusable directories (with depth 1–2 profiles),
+// detected naming convention, and skipped items for a root directory.
 type ScanResult struct {
-	Root         string         `json:"root"`
-	Entries      []FileEntry    `json:"entries"`
-	ExistingDirs []string       `json:"existing_dirs"`
-	Skipped      []SkippedEntry `json:"skipped"`
+	Root                string               `json:"root"`
+	Entries             []FileEntry          `json:"entries"`
+	ExistingDirs        []string             `json:"existing_dirs"`
+	ExistingDirProfiles []ExistingDirProfile `json:"existing_dir_profiles,omitempty"`
+	ExistingConvention  *NamingConvention    `json:"existing_convention,omitempty"`
+	Skipped             []SkippedEntry       `json:"skipped"`
 }
 
 // TooManyFilesError is returned when eligible files exceed the configured safety cap.
@@ -135,6 +137,8 @@ func Scan(root string, opts Options) (*ScanResult, error) {
 	sort.Slice(res.Skipped, func(i, j int) bool {
 		return res.Skipped[i].RelPath < res.Skipped[j].RelPath
 	})
+
+	profileExistingDirs(absRoot, res)
 
 	if len(res.Entries) > maxFiles {
 		return nil, &TooManyFilesError{Count: len(res.Entries), Limit: maxFiles}

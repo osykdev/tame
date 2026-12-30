@@ -575,12 +575,13 @@ func (m Model) handleReplanInputKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		m.pendingRefineStr = instr
 		m.refineEstTokens = m.opts.Provider.EstimateTokens(llm.PlanRequest{
-			Scan:        m.scan,
-			Prompt:      instr,
-			AllowRename: m.opts.PlanOpts.AllowRename,
-			SmartRename: m.opts.PlanOpts.SmartRename,
-			DeepHints:   m.activeDeepHints(),
-			CurrentPlan: m.plan,
+			Scan:               m.scan,
+			Prompt:             instr,
+			AllowRename:        m.opts.PlanOpts.AllowRename,
+			SmartRename:        m.opts.PlanOpts.SmartRename,
+			IgnoreExistingDirs: !m.reuseExisting,
+			DeepHints:          m.activeDeepHints(),
+			CurrentPlan:        m.plan,
 		})
 		m.mode = modeReplanConfirm
 		m.input.Blur()
@@ -1314,24 +1315,41 @@ func (m Model) renderAfterPane(innerW int, vis int) string {
 			}
 			count := m.countFolderOps(row.dir)
 			renCount := m.countFolderRenamed(row.dir)
+			isExisting := m.isExistingDir(row.dir)
 
 			rowStyle := m.theme.folderRow
 			renStyle := m.theme.renameBadge
+			exStyle := m.theme.statusOK
 			if isActiveCur {
 				rowStyle = rowStyle.Background(m.theme.highlightBg)
 				renStyle = renStyle.Background(m.theme.highlightBg)
+				exStyle = exStyle.Background(m.theme.highlightBg)
+			}
+
+			exPlain := ""
+			exRendered := ""
+			if isExisting {
+				exPlain = " [existing]"
+				exRendered = rowStyle.Render(" ") + exStyle.Render("[existing]")
 			}
 
 			if renCount > 0 {
-				suffixPlain := fmt.Sprintf(" (%d · %d renamed)", count, renCount)
+				suffixPlain := fmt.Sprintf(" (%d · %d renamed)%s", count, renCount, exPlain)
 				headPlain := fmt.Sprintf("%s%s%s %s", prefix, indent, caret, label)
 				if lipgloss.Width(headPlain)+lipgloss.Width(suffixPlain) <= innerW {
 					leftTxt := fmt.Sprintf("%s%s%s %s (%d · ", prefix, indent, caret, label, count)
 					renTxt := fmt.Sprintf("%d renamed", renCount)
-					line = rowStyle.Render(leftTxt) + renStyle.Render(renTxt) + rowStyle.Render(")")
+					line = rowStyle.Render(leftTxt) + renStyle.Render(renTxt) + rowStyle.Render(")") + exRendered
 				} else {
-					raw := fmt.Sprintf("%s%s%s %s (%d · %d renamed)", prefix, indent, caret, label, count, renCount)
+					raw := fmt.Sprintf("%s%s%s %s (%d · %d renamed)%s", prefix, indent, caret, label, count, renCount, exPlain)
 					line = rowStyle.Render(truncateStr(raw, innerW))
+				}
+			} else if isExisting {
+				basePlain := fmt.Sprintf("%s%s%s %s (%d)", prefix, indent, caret, label, count)
+				if lipgloss.Width(basePlain)+lipgloss.Width(exPlain) <= innerW {
+					line = rowStyle.Render(basePlain) + exRendered
+				} else {
+					line = rowStyle.Render(truncateStr(basePlain+exPlain, innerW))
 				}
 			} else {
 				raw := fmt.Sprintf("%s%s%s %s (%d)", prefix, indent, caret, label, count)
@@ -1522,10 +1540,14 @@ func (m Model) currentDetailLine() string {
 		if m.collapsed[row.dir] {
 			action = "expand"
 		}
-		if renamed > 0 {
-			return fmt.Sprintf("folder [%s]: %d files (%d staged · %d renamed)  —  [c] %s  [e] rename folder", label, total, staged, renamed, action)
+		exNote := ""
+		if m.isExistingDir(row.dir) {
+			exNote = " (existing)"
 		}
-		return fmt.Sprintf("folder [%s]: %d files (%d staged)  —  [c] %s  [e] rename folder", label, total, staged, action)
+		if renamed > 0 {
+			return fmt.Sprintf("folder [%s]%s: %d files (%d staged · %d renamed)  —  [c] %s  [e] rename folder", label, exNote, total, staged, renamed, action)
+		}
+		return fmt.Sprintf("folder [%s]%s: %d files (%d staged)  —  [c] %s  [e] rename folder", label, exNote, total, staged, action)
 	}
 	if op := m.findOp(row.opID); op != nil {
 		detail := formatOpDetail(op)

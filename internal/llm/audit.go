@@ -69,7 +69,7 @@ func (c *OpenAICompatClient) runSelfAuditPass(
 		if o < len(yearOptMaps) && yearOptMaps[o] != nil {
 			continue // Skip deterministic pure-year Timeline options.
 		}
-		targets := findFoldersToAudit(req.Scan, optOps[o], clusteredEntrySet)
+		targets := findFoldersToAudit(req.Scan, optOps[o], clusteredEntrySet, !req.IgnoreExistingDirs)
 		if len(targets) == 0 {
 			continue
 		}
@@ -200,7 +200,7 @@ func (c *OpenAICompatClient) auditSingleOption(
 	}
 }
 
-func findFoldersToAudit(scan *scanner.ScanResult, ops []planner.RawOperation, clusteredEntrySet map[int]bool) []auditFolderTarget {
+func findFoldersToAudit(scan *scanner.ScanResult, ops []planner.RawOperation, clusteredEntrySet map[int]bool, respectExisting bool) []auditFolderTarget {
 	type folderBucket struct {
 		dir       string
 		indices   []int
@@ -209,12 +209,21 @@ func findFoldersToAudit(scan *scanner.ScanResult, ops []planner.RawOperation, cl
 	}
 	buckets := make(map[string]*folderBucket)
 
+	existingDepth2 := make(map[string]bool)
+	if respectExisting && scan != nil {
+		for _, p := range scan.ReusableDirProfiles() {
+			if p.Depth >= 2 {
+				existingDepth2[norm.NFC.String(p.RelPath)] = true
+			}
+		}
+	}
+
 	for i, op := range ops {
 		if clusteredEntrySet[i] {
 			continue // Never break up homogeneous pattern clusters (e.g. 400 camera photos).
 		}
 		dir := norm.NFC.String(planner.DestDir(op.To))
-		if dir == "." || dir == "" {
+		if dir == "." || dir == "" || existingDepth2[dir] {
 			continue
 		}
 		b, ok := buckets[dir]
