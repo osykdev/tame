@@ -1569,8 +1569,8 @@ func (m Model) renderAfterPane(innerW int, vis int) string {
 
 			rowStyle := m.theme.folderRow
 			dimStyle := m.theme.dimText
-			renStyle := m.theme.renameBadge
-			exStyle := m.theme.statusOK
+			renStyle := m.theme.renameBadge.Bold(false)
+			exStyle := m.theme.statusOK.Bold(false)
 			if isActiveCur {
 				rowStyle = rowStyle.Background(m.theme.highlightBg)
 				dimStyle = dimStyle.Background(m.theme.highlightBg)
@@ -1579,16 +1579,14 @@ func (m Model) renderAfterPane(innerW int, vis int) string {
 			}
 
 			sizePlain := ""
-			sizeRendered := ""
 			if fBytes > 0 {
 				sizePlain = " · " + formatBytes(fBytes)
-				sizeRendered = dimStyle.Render(sizePlain)
 			}
 			exPlain := ""
 			exRendered := ""
 			if isExisting {
 				exPlain = " [existing]"
-				exRendered = rowStyle.Render(" ") + exStyle.Render("[existing]")
+				exRendered = dimStyle.Render(" ") + exStyle.Render("[existing]")
 			}
 
 			headPlain := fmt.Sprintf("%s%s%s %s", prefix, indent, caret, label)
@@ -1598,9 +1596,9 @@ func (m Model) renderAfterPane(innerW int, vis int) string {
 				noSizePlain := fmt.Sprintf("%s (%d · %d renamed)%s", headPlain, count, renCount, exPlain)
 				renTxt := fmt.Sprintf("%d renamed", renCount)
 				if lipgloss.Width(fullPlain) <= innerW {
-					line = rowStyle.Render(fmt.Sprintf("%s (%d", headPlain, count)) + sizeRendered + rowStyle.Render(" · ") + renStyle.Render(renTxt) + rowStyle.Render(")") + exRendered
+					line = rowStyle.Render(headPlain) + dimStyle.Render(fmt.Sprintf(" (%d%s · ", count, sizePlain)) + renStyle.Render(renTxt) + dimStyle.Render(")") + exRendered
 				} else if lipgloss.Width(noSizePlain) <= innerW {
-					line = rowStyle.Render(fmt.Sprintf("%s (%d · ", headPlain, count)) + renStyle.Render(renTxt) + rowStyle.Render(")") + exRendered
+					line = rowStyle.Render(headPlain) + dimStyle.Render(fmt.Sprintf(" (%d · ", count)) + renStyle.Render(renTxt) + dimStyle.Render(")") + exRendered
 				} else {
 					line = rowStyle.Render(truncateStr(noSizePlain, innerW))
 				}
@@ -1608,9 +1606,9 @@ func (m Model) renderAfterPane(innerW int, vis int) string {
 				fullPlain := fmt.Sprintf("%s (%d%s)%s", headPlain, count, sizePlain, exPlain)
 				noSizePlain := fmt.Sprintf("%s (%d)%s", headPlain, count, exPlain)
 				if lipgloss.Width(fullPlain) <= innerW {
-					line = rowStyle.Render(fmt.Sprintf("%s (%d", headPlain, count)) + sizeRendered + rowStyle.Render(")") + exRendered
+					line = rowStyle.Render(headPlain) + dimStyle.Render(fmt.Sprintf(" (%d%s)", count, sizePlain)) + exRendered
 				} else if lipgloss.Width(noSizePlain) <= innerW {
-					line = rowStyle.Render(fmt.Sprintf("%s (%d)", headPlain, count)) + exRendered
+					line = rowStyle.Render(headPlain) + dimStyle.Render(fmt.Sprintf(" (%d)", count)) + exRendered
 				} else {
 					line = rowStyle.Render(truncateStr(noSizePlain, innerW))
 				}
