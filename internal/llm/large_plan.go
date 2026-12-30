@@ -1039,7 +1039,7 @@ func buildUnifiedStage1Messages(
 	granularityRule := fmt.Sprintf(`- NATURAL GRANULARITY & MUTUALLY EXCLUSIVE FOLDERS (NO ARTIFICIAL FLOOR, UP TO %d FOLDERS):
    * Do NOT force a minimum folder count — if 400 files are genuinely homogeneous (e.g. camera photos), keep them in 1 folder and NEVER invent artificial splits like "Photos_1", "Photos_2".
    * Conversely, when many genuinely distinct topics exist, use up to %d specific folders (or clean 2-level "Parent/Subtopic" paths such as "교육/시험·평가", "교육/학급·세특", "생활/금융·세무", "생활/주거·부동산") instead of cramming 40-80 mixed documents into a few vague catch-all buckets.
-   * MUTUALLY EXCLUSIVE SIBLINGS: Under the same parent folder, NEVER create multiple overlapping sibling folders that repeat the same core topic keyword (e.g. NEVER create "생활/금융·계좌", "생활/금융·대출", and "생활/금융·주거" side by side — consolidate into clean orthogonal folders like "생활/금융·세무" and "생활/주거·부동산").`, maxFolders, maxFolders) + deepPeekRule + styleMemRule
+   * MUTUALLY EXCLUSIVE SIBLINGS (NO REPEATED PREFIXES): Under the same parent folder, NEVER create multiple overlapping sibling folders that repeat the same leading topic keyword (e.g. NEVER create "생활/금융·계좌", "생활/금융·대출", "생활/금융·주거" OR "04_FILES/개발·데이터", "04_FILES/개발·보안·인증", "04_FILES/개발·앱·웹 프로젝트" side by side — either consolidate OR strip the redundant shared prefix into crisp orthogonal names like "04_FILES/데이터·백업", "04_FILES/보안·인증", "04_FILES/웹·앱 프로젝트").`, maxFolders, maxFolders) + deepPeekRule + styleMemRule
 
 	existingDirRule := ""
 	if !req.IgnoreExistingDirs && (len(existingProfiles) > 0 || len(existingDirs) > 0) {
@@ -1062,7 +1062,7 @@ func buildUnifiedStage1Messages(
         - NEVER force files into vague placeholder folders ("generic": true, e.g. "새 폴더", "temp", "etc").
      3. %s
      4. ZERO ROOT STRANDING: NEVER leave files unassigned at root (-1) in "Match Existing". Every single file and cluster must fit into an existing trunk/subfolder or a clean new folder!
-   * MAKE OPTIONS 2 & 3 two distinct alternative organizations (e.g. Nested Tree, Year & Topic, By Purpose, Numbered) so the user can compare "Match Existing" against fresh alternative layouts.`, meaningfulExistingCount, strings.TrimSpace(convGuidance))
+   * MAKE OPTIONS 2 & 3 two distinct fresh alternatives (e.g. Option 2 "Nested Tree" as a pure topic-driven 2-level tree with 4-6 broad parents -> clean child subtopics independent of existing folder names, and Option 3 "Year & Topic" or "By Purpose" / "Numbered"). NEVER label a flat 1-level folder list as "Nested Tree" — if an option uses flat 1-level folders, title it "By Topic", "By Purpose", or "Numbered"!`, meaningfulExistingCount, strings.TrimSpace(convGuidance))
 		} else {
 			existingDirRule = fmt.Sprintf(`
 - EXISTING DIRECTORY REUSE: Inspect "existing_dir_profiles" (path, samples, exts). Reuse matching existing depth-1 or depth-2 folders instead of creating synonym duplicates, respect strict topic scope on narrow subfolders and "outlier": true folders, and NEVER force files into unrelated or generic placeholder folders ("generic": true).
@@ -1103,7 +1103,7 @@ Strict rules:
 2. DATA-DRIVEN, ADAPTIVE 3 STRATEGIES (DO NOT HARDCODE THE SAME 3 TITLES EVERY TIME):
    - Analyze this folder's actual contents (existing directories, topic diversity, year spread, file formats, personal/work mix) and select the **3 best-fitting, structurally distinct** organizational axes from this palette (or invent a sharper 1-3 word English title that fits the data):
      * **Match Existing** (` + "`Match Existing`" + `): Reuse matching existing depth-1 & depth-2 folders and inherit any consistent existing naming/numbering convention for new folders (required as Option 1 whenever >= 2 meaningful existing folders are provided).
-     * **Nested Tree** (` + "`Nested Tree`" + ` / ` + "`By Hierarchy`" + `): Clean 2-level "Parent/Subtopic" folders separating broad areas into specific leaf folders (ideal when a folder has many mixed topics).
+     * **Nested Tree** (` + "`Nested Tree`" + ` / ` + "`By Hierarchy`" + `): Clean 2-level "Parent/Subtopic" folders grouped under 4-6 clear top-level domains (at least 60% of folders MUST use "Parent/Subtopic" 2-level paths — NEVER use this title for a flat 1-level list!).
      * **Fine-Grained Topic** (` + "`By Topic`" + ` / ` + "`By Domain`" + `): Flat, specific subject folders separating clear sub-domains cleanly.
      * **Numbered Workflow** (` + "`Numbered`" + ` / ` + "`By Priority`" + `): Zero-padded "01_...", "02_..." workflow/importance folders (never 1 folder per file).
      * **Year & Topic / Chronological** (` + "`Year & Topic`" + ` or ` + "`By Year`" + `): Nested "2025년/교육", "2025년/금융" when years contain many diverse files, OR pure year folders ("2024년", "2025년", "2026년") when simple chronological grouping fits better.
@@ -1292,6 +1292,22 @@ func sanitizeStage1Response(resp *stage1Response, singleOption bool) {
 			})
 		}
 		opt.Folders = cleanFolders
+
+		// Guard against title-structure mismatch: if an option is titled "Nested Tree" / "By Hierarchy"
+		// yet contains zero nested ("Parent/Child") folders, relabel honestly as "By Topic".
+		titleLow := strings.ToLower(opt.Title)
+		if strings.Contains(titleLow, "nested") || strings.Contains(titleLow, "hierarchy") {
+			hasNested := false
+			for _, f := range opt.Folders {
+				if strings.Contains(f.Name, "/") {
+					hasNested = true
+					break
+				}
+			}
+			if !hasNested {
+				opt.Title = "By Topic"
+			}
+		}
 
 		remapIdx := func(oldIdx int) int {
 			if oldIdx < 0 {

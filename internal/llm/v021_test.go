@@ -98,3 +98,31 @@ func TestEnforceSiblingCoLocationKeepsMultiFormatAndVersionPairsTogether(t *test
 		t.Errorf("opaque 1.pdf and 1.jpg should NOT be forced into same folder")
 	}
 }
+
+func TestSanitizeStage1RelabelsFlatNestedTreeToByTopic(t *testing.T) {
+	resp := &stage1Response{
+		Options: []stage1Option{
+			{
+				Title: "Nested Tree",
+				Folders: []stage1Folder{
+					{Name: "교육·수업"},
+					{Name: "금융·주거"},
+				},
+			},
+			{
+				Title: "Nested Tree",
+				Folders: []stage1Folder{
+					{Name: "교육/수업"},
+					{Name: "생활/금융·주거"},
+				},
+			},
+		},
+	}
+	sanitizeStage1Response(resp, false)
+	if resp.Options[0].Title != "By Topic" {
+		t.Errorf("expected flat 'Nested Tree' relabeled honestly to 'By Topic', got %q", resp.Options[0].Title)
+	}
+	if resp.Options[1].Title != "Nested Tree" {
+		t.Errorf("expected genuinely nested 'Nested Tree' to keep its title, got %q", resp.Options[1].Title)
+	}
+}
