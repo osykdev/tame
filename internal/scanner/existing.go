@@ -24,14 +24,16 @@ const (
 // ExistingDirProfile summarizes an existing directory (depth 1 or 2) inside the target root
 // using metadata only (file contents are never read).
 type ExistingDirProfile struct {
-	RelPath     string   `json:"rel_path"`
-	Depth       int      `json:"depth"`
-	FileCount   int      `json:"file_count"`
-	SubdirCount int      `json:"subdir_count,omitempty"`
-	SampleFiles []string `json:"sample_files,omitempty"`
-	TopExts     []string `json:"top_exts,omitempty"`
-	Protected   bool     `json:"protected,omitempty"` // True for code/project repos (.git, package.json, go.mod, etc.)
-	IsGeneric   bool     `json:"is_generic,omitempty"`
+	RelPath         string   `json:"rel_path"`
+	Depth           int      `json:"depth"`
+	FileCount       int      `json:"file_count"`
+	SubdirCount     int      `json:"subdir_count,omitempty"`
+	SampleFiles     []string `json:"sample_files,omitempty"`
+	TopExts         []string `json:"top_exts,omitempty"`
+	Protected       bool     `json:"protected,omitempty"`       // True for code/project repos (.git, package.json, go.mod, etc.)
+	IsGeneric       bool     `json:"is_generic,omitempty"`      // True for vague placeholders (temp, 새 폴더, etc.)
+	IsOutlier       bool     `json:"is_outlier,omitempty"`      // True when top-level dir does not follow the dominant root naming convention (e.g. "stitch" next to "01_DOCUMENT".."04_FILES")
+	ChildConvention string   `json:"child_convention,omitempty"` // Detected naming convention among this folder's depth-2 children, if any
 }
 
 // NamingConvention describes a consistent directory naming pattern detected across
@@ -138,6 +140,55 @@ func profileExistingDirs(absRoot string, res *ScanResult) {
 
 	res.ExistingDirProfiles = profiles
 	res.ExistingConvention = DetectNamingConvention(profiles)
+
+	// Tag top-level outliers (dirs that don't match a strong root prefix/year convention,
+	// e.g. "stitch" alongside "01_DOCUMENT".."04_FILES") and detect per-parent child conventions.
+	if res.ExistingConvention != nil {
+		for i := range res.ExistingDirProfiles {
+			p := &res.ExistingDirProfiles[i]
+			if p.Depth != 1 || p.Protected || p.IsGeneric {
+				continue
+			}
+			if !matchesConventionPattern(p.RelPath, res.ExistingConvention.Pattern) {
+				p.IsOutlier = true
+			}
+		}
+	}
+
+	childrenByParent := make(map[string][]ExistingDirProfile)
+	for _, p := range res.ExistingDirProfiles {
+		if p.Depth == 2 && !p.Protected {
+			parent := filepath.ToSlash(filepath.Dir(filepath.FromSlash(p.RelPath)))
+			childCopy := p
+			childCopy.RelPath = filepath.Base(filepath.FromSlash(p.RelPath))
+			childCopy.Depth = 1
+			childrenByParent[parent] = append(childrenByParent[parent], childCopy)
+		}
+	}
+	for i := range res.ExistingDirProfiles {
+		p := &res.ExistingDirProfiles[i]
+		if p.Depth != 1 || p.Protected {
+			continue
+		}
+		if kids := childrenByParent[p.RelPath]; len(kids) >= 2 {
+			if childConv := DetectNamingConvention(kids); childConv != nil {
+				p.ChildConvention = childConv.Summary
+			}
+		}
+	}
+}
+
+func matchesConventionPattern(name, pattern string) bool {
+	switch pattern {
+	case "numbered":
+		return reNumberedPrefix.MatchString(name) && !reYearDir.MatchString(name)
+	case "year":
+		return reYearDir.MatchString(name)
+	case "bracket_prefix":
+		return reBracketPrefix.MatchString(name)
+	default:
+		return true
+	}
 }
 
 func inspectSingleDir(absDir, relSlash string, depth int) (ExistingDirProfile, []string) {

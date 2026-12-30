@@ -257,8 +257,8 @@ func (m Model) handleReviewKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 
-	case "c":
-		if len(m.afterRows) > 0 && m.afterCursor < len(m.afterRows) {
+	case " ", "c":
+		if m.focus == paneAfter && len(m.afterRows) > 0 && m.afterCursor < len(m.afterRows) {
 			row := m.afterRows[m.afterCursor]
 			dir := row.dir
 			if !row.isFolder {
@@ -272,6 +272,15 @@ func (m Model) handleReviewKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				m.selectFolderRow(dir)
 			}
 			m.adjustScroll()
+		} else if m.focus == paneBefore && m.scan != nil && len(m.scan.Entries) > 0 {
+			rel := m.scan.Entries[m.beforeCursor].RelPath
+			if op := m.findOpByFrom(rel); op != nil {
+				dir := planner.DestDir(op.To)
+				m.collapsed[dir] = !m.collapsed[dir]
+				m.rebuildAfterRows()
+				m.syncAfterFromBefore()
+				m.adjustScroll()
+			}
 		}
 		return m, nil
 
@@ -312,7 +321,7 @@ func (m Model) handleReviewKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 
-	case " ":
+	case "t":
 		if m.focus == paneAfter && len(m.afterRows) > 0 {
 			row := m.afterRows[m.afterCursor]
 			if row.isFolder {
@@ -406,12 +415,12 @@ func (m Model) handleReviewKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "enter":
 		stagedValid, stagedBlocked, _ := m.plan.Stats()
 		if stagedBlocked > 0 {
-			m.statusMsg = fmt.Sprintf("Cannot apply: %d staged item(s) have conflicts or invalid paths (press e to fix or Space to uncheck).", stagedBlocked)
+			m.statusMsg = fmt.Sprintf("Cannot apply: %d staged item(s) have conflicts or invalid paths (press e to fix or t to uncheck).", stagedBlocked)
 			m.statusIsErr = true
 			return m, nil
 		}
 		if stagedValid == 0 {
-			m.statusMsg = "Nothing staged to apply — press Space to stage files."
+			m.statusMsg = "Nothing staged to apply — press t to stage files."
 			m.statusIsErr = true
 			return m, nil
 		}
@@ -806,6 +815,33 @@ func allTreeDirs(plan *planner.Plan) []string {
 	}
 	sort.Strings(dirs)
 	return dirs
+}
+
+// leafTreeDirs returns folders that do NOT contain child subdirectories (i.e. leaf folders
+// directly holding files). Collapsing only leaf folders keeps depth-1 parent trunks expanded
+// so 2-depth trees immediately reveal their full folder hierarchy on load.
+func leafTreeDirs(plan *planner.Plan) []string {
+	all := allTreeDirs(plan)
+	if len(all) == 0 {
+		return nil
+	}
+	hasChild := make(map[string]bool, len(all))
+	for _, d := range all {
+		if d == "." || !strings.Contains(d, "/") {
+			continue
+		}
+		ancs := dirAncestors(d)
+		for _, anc := range ancs[:len(ancs)-1] {
+			hasChild[anc] = true
+		}
+	}
+	var leaves []string
+	for _, d := range all {
+		if !hasChild[d] {
+			leaves = append(leaves, d)
+		}
+	}
+	return leaves
 }
 
 func (m *Model) rebuildOpIndexes() {
@@ -1274,9 +1310,9 @@ func (m Model) viewReview() string {
 		b.WriteString("  " + m.theme.statusWarn.Render("⚠ "+truncateStr(m.plan.Warnings[0], max(30, m.width-6))) + "\n")
 	}
 
-	help := "[↑/↓] move    [space] toggle    [c] fold    [/] find    [enter] apply    [?] keys"
+	help := "[↑/↓] move    [space] fold    [t] toggle    [/] find    [enter] apply    [?] keys"
 	if len(m.plans) > 1 {
-		help = "[←/→] plan    [space] toggle    [c] fold    [/] find    [enter] apply    [?] keys"
+		help = "[←/→] plan    [space] fold    [t] toggle    [/] find    [enter] apply    [?] keys"
 	}
 	switch m.mode {
 	case modeEditFile, modeEditFolder, modeReplanInput:
@@ -1310,7 +1346,7 @@ func (m Model) viewReviewHelpOverlay() string {
 		row("↑/↓  or  Wheel", "Move cursor / scroll (Before & After stay synchronized)"),
 		row("PgUp / PgDn", "Jump-scroll long lists (Ctrl+U/D, Home/End)"),
 		row("Tab", "Switch focus between After and Before panes"),
-		row("c  /  C  /  Click", "Collapse or expand one folder (c/click) or all folders (C)"),
+		row("Space / C / Click", "Collapse or expand one folder (Space/click) or all folders (C)"),
 		"",
 		sec.Render("FILTER & INSPECT"),
 		row("/", "Live search by original filename, renamed name, or folder"),
@@ -1318,7 +1354,7 @@ func (m Model) viewReviewHelpOverlay() string {
 		row("Esc", "Clear active filter, or return to Home menu"),
 		"",
 		sec.Render("STAGE, EDIT & APPLY"),
-		row("Space  /  a", "Toggle file or folder subtree (Space), or toggle all (a)"),
+		row("t  /  a", "Toggle file or folder subtree (t), or toggle all (a)"),
 		row("e", "Edit destination folder, smart-renamed path, or folder name"),
 		row("x", "Keep original filename on a smart-renamed file (toggle)"),
 		row("r", "Refine the active strategy with a follow-up prompt"),
@@ -1772,9 +1808,9 @@ func (m Model) currentDetailLine() string {
 			exNote = " (existing)"
 		}
 		if renamed > 0 {
-			return fmt.Sprintf("folder [%s]%s: %d files (%d staged · %d renamed)  —  [c] %s  [e] rename folder", label, exNote, total, staged, renamed, action)
+			return fmt.Sprintf("folder [%s]%s: %d files (%d staged · %d renamed)  —  [space] %s  [t] toggle  [e] rename", label, exNote, total, staged, renamed, action)
 		}
-		return fmt.Sprintf("folder [%s]%s: %d files (%d staged)  —  [c] %s  [e] rename folder", label, exNote, total, staged, action)
+		return fmt.Sprintf("folder [%s]%s: %d files (%d staged)  —  [space] %s  [t] toggle  [e] rename", label, exNote, total, staged, action)
 	}
 	if op := m.findOp(row.opID); op != nil {
 		detail := formatOpDetail(op)

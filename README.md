@@ -131,9 +131,8 @@ tame history         # inspect past transactions
 | `/` | Live search/filter by original filename, renamed filename, or folder (`Esc` to clear) |
 | `f` | Toggle **renamed-only** filter to quickly inspect smart-renamed files (`Esc` to clear) |
 | `x` | Keep original filename on a smart-renamed file while preserving its target folder (press again to restore) |
-| `Space` | Stage/unstage a file, folder, or entire nested folder subtree |
-| `c` / `C` | Collapse or expand the focused parent/child folder (`c`) or all folders at once (`C`) |
-| `a` | Toggle all valid moves |
+| `Space` / `C` | Collapse or expand the focused parent/child folder (`Space`, or click) or all folders at once (`C`) |
+| `t` / `a` | Stage/unstage a file, folder, or entire nested folder subtree (`t`), or toggle all valid moves (`a`) |
 | `e` | Edit destination folder inline (or full path for smart-renamed files, or batch-rename a folder/subtree) with live validation |
 | `r` | Refine the active strategy with a follow-up prompt (shows token estimate first; preserves manual edits & toggles) |
 | `Tab` | Switch pane focus (or autocomplete custom folder paths in the Folder Picker) |

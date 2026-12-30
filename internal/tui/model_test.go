@@ -379,10 +379,10 @@ func TestSwitchBetweenThreeStrategyOptionsWithLeftRight(t *testing.T) {
 		t.Fatalf("expected active tab [1/3 By Topic] in view:\n%s", m.View())
 	}
 
-	// Switch to Before pane to toggle first file off in Option 1, then switch right to Option 2
+	// Switch to Before pane to toggle first file off in Option 1 with 't', then switch right to Option 2
 	next, _ = m.Update(keyMsg("tab"))
 	m = next.(Model)
-	next, _ = m.Update(keyMsg(" "))
+	next, _ = m.Update(keyMsg("t"))
 	m = next.(Model)
 	next, _ = m.Update(keyMsg("right"))
 	m = next.(Model)
@@ -848,34 +848,34 @@ func TestNestedTreeIndentationIndependentCollapseAndParentActions(t *testing.T) 
 		}
 	}
 
-	// Collapse ONLY child folder 거래·대출/ (cursor down -> row [1] -> press 'c')
+	// Collapse ONLY child folder 거래·대출/ (cursor down -> row [1] -> press Space!)
 	next, _ = m.Update(keyMsg("down"))
 	m = next.(Model)
-	next, _ = m.Update(keyMsg("c"))
+	next, _ = m.Update(keyMsg(" "))
 	m = next.(Model)
 	if !m.collapsed["금융·주거/거래·대출"] || m.collapsed["금융·주거"] {
-		t.Fatalf("expected only child folder collapsed, got %+v", m.collapsed)
+		t.Fatalf("expected only child folder collapsed via Space, got %+v", m.collapsed)
 	}
 	// Rows should now be: 금융·주거, 거래·대출(collapsed), 보험·세금, 세금.pdf -> 4 rows!
 	if len(m.afterRows) != 4 {
 		t.Fatalf("expected 4 rows after collapsing child folder, got %d", len(m.afterRows))
 	}
 
-	// Move up to parent 금융·주거 and collapse it -> hides all children (1 row total!)
+	// Move up to parent 금융·주거 and collapse it with Space -> hides all children (1 row total!)
 	next, _ = m.Update(keyMsg("up"))
 	m = next.(Model)
-	next, _ = m.Update(keyMsg("c"))
+	next, _ = m.Update(keyMsg(" "))
 	m = next.(Model)
 	if len(m.afterRows) != 1 {
 		t.Fatalf("expected 1 row after collapsing parent folder, got %d", len(m.afterRows))
 	}
 
-	// Toggle Space on parent folder -> unstages all 3 files across both nested subfolders!
-	next, _ = m.Update(keyMsg(" "))
+	// Toggle 't' on parent folder -> unstages all 3 files across both nested subfolders!
+	next, _ = m.Update(keyMsg("t"))
 	m = next.(Model)
 	staged, _, _ := m.plan.Stats()
 	if staged != 0 {
-		t.Fatalf("expected parent Space toggle to unstage all 3 descendant files, got staged=%d", staged)
+		t.Fatalf("expected parent 't' toggle to unstage all 3 descendant files, got staged=%d", staged)
 	}
 
 	// Press 'C' -> expands both parent and child folders back to all 6 rows!
@@ -883,6 +883,50 @@ func TestNestedTreeIndentationIndependentCollapseAndParentActions(t *testing.T) 
 	m = next.(Model)
 	if len(m.afterRows) != 6 {
 		t.Fatalf("expected 'C' to expand all nested folders to 6 rows, got %d", len(m.afterRows))
+	}
+}
+
+func TestLargeNestedTreeAutoExpandsDepth1AndCollapsesLeafDepth2(t *testing.T) {
+	root := t.TempDir()
+	var ops []planner.RawOperation
+	for i := 1; i <= 100; i++ {
+		name := fmt.Sprintf("IMG_%04d.jpg", i)
+		_ = os.WriteFile(filepath.Join(root, name), []byte("img"), 0o644)
+		ops = append(ops, planner.RawOperation{From: name, To: "이미지/카메라 사진/" + name})
+	}
+	for i := 1; i <= 60; i++ {
+		name := fmt.Sprintf("doc_%03d.pdf", i)
+		_ = os.WriteFile(filepath.Join(root, name), []byte("pdf"), 0o644)
+		ops = append(ops, planner.RawOperation{From: name, To: "교육/시험·평가/" + name})
+	}
+
+	m := NewModel(Options{
+		TargetPath:    root,
+		ScanOpts:      scanner.Options{},
+		PlanOpts:      planner.DefaultOptions(),
+		Provider:      &fakeProvider{resp: &llm.PlanResponse{Options: []llm.PlanOption{{Title: "Nested Tree", Summary: "2-level", Operations: ops}}}},
+		EndpointLabel: "openai/gpt-6-luna",
+		Store:         history.NewStore(t.TempDir()),
+	})
+	next, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: 28})
+	m = next.(Model)
+	next, _ = m.Update(m.scanCmd()())
+	m = next.(Model)
+	next, _ = m.Update(keyMsg("enter"))
+	m = next.(Model)
+	next, _ = m.Update(m.planCmd("", false)())
+	m = next.(Model)
+
+	// Depth-1 parents (이미지, 교육) must stay EXPANDED; depth-2 leaf folders (이미지/카메라 사진, 교육/시험·평가) collapsed!
+	if m.collapsed["이미지"] || m.collapsed["교육"] {
+		t.Fatalf("expected depth-1 parent folders expanded by default, got %+v", m.collapsed)
+	}
+	if !m.collapsed["이미지/카메라 사진"] || !m.collapsed["교육/시험·평가"] {
+		t.Fatalf("expected depth-2 leaf folders collapsed by default, got %+v", m.collapsed)
+	}
+	// Total visible rows: 2 depth-1 parents + 2 depth-2 children = 4 rows!
+	if len(m.afterRows) != 4 {
+		t.Fatalf("expected 4 visible 2-depth tree rows on load, got %d", len(m.afterRows))
 	}
 }
 

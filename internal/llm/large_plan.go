@@ -875,11 +875,13 @@ func buildUnifiedStage1Messages(
 		CurFolder string `json:"cur_folder,omitempty"`
 	}
 	type existingDirPayload struct {
-		Path    string   `json:"path"`
-		Files   int      `json:"files"`
-		Samples []string `json:"samples,omitempty"`
-		Exts    []string `json:"exts,omitempty"`
-		Generic bool     `json:"generic,omitempty"`
+		Path            string   `json:"path"`
+		Files           int      `json:"files"`
+		Samples         []string `json:"samples,omitempty"`
+		Exts            []string `json:"exts,omitempty"`
+		Generic         bool     `json:"generic,omitempty"`
+		Outlier         bool     `json:"outlier,omitempty"`
+		ChildConvention string   `json:"child_convention,omitempty"`
 	}
 	type stage1Payload struct {
 		FolderLanguage        string                    `json:"folder_language"`
@@ -929,11 +931,13 @@ func buildUnifiedStage1Messages(
 					samples = samples[:3]
 				}
 				existingProfiles = append(existingProfiles, existingDirPayload{
-					Path:    p.RelPath,
-					Files:   p.FileCount,
-					Samples: samples,
-					Exts:    p.TopExts,
-					Generic: p.IsGeneric,
+					Path:            p.RelPath,
+					Files:           p.FileCount,
+					Samples:         samples,
+					Exts:            p.TopExts,
+					Generic:         p.IsGeneric,
+					Outlier:         p.IsOutlier,
+					ChildConvention: p.ChildConvention,
 				})
 			}
 			existingConv = req.Scan.ExistingConvention
@@ -1039,26 +1043,30 @@ func buildUnifiedStage1Messages(
 
 	existingDirRule := ""
 	if !req.IgnoreExistingDirs && (len(existingProfiles) > 0 || len(existingDirs) > 0) {
-		convGuidance := `   * NO UNIFORM NAMING CONVENTION DETECTED: Existing folders are inconsistent or ad-hoc. Do NOT mimic messy or vague names ("새 폴더", "temp", "etc"). Name any newly created folders cleanly in "folder_language".`
+		convGuidance := `NO UNIFORM ROOT CONVENTION: Existing top-level folders are ad-hoc. Do NOT mimic messy names ("새 폴더", "temp", "etc"). Name new folders cleanly in "folder_language".`
 		if existingConv != nil {
 			nextNote := ""
 			if existingConv.NextPrefix != "" {
-				nextNote = fmt.Sprintf(` Start numbering newly created top-level folders from %q onward (e.g. %s...).`, existingConv.NextPrefix, existingConv.NextPrefix)
+				nextNote = fmt.Sprintf(` Start new top-level folders from %q onward.`, existingConv.NextPrefix)
 			}
-			convGuidance = fmt.Sprintf(`   * EXISTING NAMING CONVENTION DETECTED (%s): For any newly created folders in the existing-aware option, inherit this exact naming convention (style/case/separator/language).%s`, existingConv.Summary, nextNote)
+			convGuidance = fmt.Sprintf(`ROOT CONVENTION DETECTED (%s): Apply this root naming convention ONLY to newly created TOP-LEVEL folders.%s For NEW CHILD SUBFOLDERS inside an existing trunk (e.g. "01_DOCUMENT/..."), do NOT apply the root numbering unless that parent explicitly has a "child_convention" — otherwise use clean, natural names in "folder_language" (e.g. "01_DOCUMENT/교육·수업", "01_DOCUMENT/금융·세무", NEVER starting randomly at "02_").`, existingConv.Summary, nextNote)
 		}
 		if meaningfulExistingCount >= 2 && !singleOption && req.CurrentPlan == nil {
 			existingDirRule = fmt.Sprintf(`
 - EXISTING DIRECTORY INTELLIGENCE (CRITICAL — %d meaningful existing folders found in "existing_dir_profiles"):
-   * MAKE OPTION 1 titled "Match Existing":
-     1. REUSE FIRST (DEPTH 1 & DEPTH 2): Inspect each folder's "path", "samples", and "exts". Whenever files genuinely fit an existing folder — including an existing depth-2 subfolder like "02_FINANCE/Receipts" — route them directly into that EXACT existing path instead of inventing a duplicate/synonym folder!
-     2. SELECTIVE REUSE ONLY: NEVER force files into unrelated folders or vague placeholder folders ("generic": true, e.g. "새 폴더", "temp", "etc", "misc") unless the existing folder's "samples" prove an exact match. Whenever files do not genuinely belong in any existing folder, create a clean new folder for them.
+   * MAKE OPTION 1 titled "Match Existing" AS HIGH-QUALITY AS A NESTED TREE:
+     1. BROAD EXISTING TRUNKS -> 2-LEVEL SUBTOPICS UPFRONT: Whenever a broad existing top-level category (e.g. "01_DOCUMENT", "02_IMAGE", "04_FILES", "Documents", "Images") will receive many diverse files (>15 mixed files), DO NOT dump them all flat into that single parent folder! Use it as the **Parent Trunk** and create 3-5 clean, MUTUALLY EXCLUSIVE 2-level child folders inside it upfront (e.g. "01_DOCUMENT/교육·수업", "01_DOCUMENT/학생기록", "01_DOCUMENT/금융·세무", "01_DOCUMENT/주거·대출", "02_IMAGE/카메라 사진", "02_IMAGE/AI 생성 이미지", "02_IMAGE/그래픽·자료") alongside any matching existing child folders!
+     2. STRICT SCOPE GUARD FOR NARROW & OUTLIER FOLDERS:
+        - Existing depth-2 subfolders with narrow, specific names (e.g. "03_MUSIC/01_결혼식샘플", "01_DOCUMENT/진우♡정은 예식자료", "어머니강의노트/...") MUST ONLY receive files whose name/content **explicitly and specifically** matches that narrow topic! NEVER dump general music into a wedding-sample subfolder, and NEVER dump non-installer data/code into an "INSTALL" subfolder.
+        - Top-level folders marked "outlier": true (e.g. a project/app folder like "stitch" sitting alongside numbered "01_...".."04_..." trunks) are narrow special-purpose folders — ONLY route files into them on an exact, unmistakable match; NEVER use an outlier folder as a generic catch-all!
+        - NEVER force files into vague placeholder folders ("generic": true, e.g. "새 폴더", "temp", "etc").
      3. %s
+     4. ZERO ROOT STRANDING: NEVER leave files unassigned at root (-1) in "Match Existing". Every single file and cluster must fit into an existing trunk/subfolder or a clean new folder!
    * MAKE OPTIONS 2 & 3 two distinct alternative organizations (e.g. Nested Tree, Year & Topic, By Purpose, Numbered) so the user can compare "Match Existing" against fresh alternative layouts.`, meaningfulExistingCount, strings.TrimSpace(convGuidance))
 		} else {
 			existingDirRule = fmt.Sprintf(`
-- EXISTING DIRECTORY REUSE: Inspect "existing_dir_profiles" (path, samples, exts). Reuse matching existing depth-1 or depth-2 folders instead of creating synonym duplicates, but NEVER force files into unrelated or generic placeholder folders ("generic": true).
-%s`, convGuidance)
+- EXISTING DIRECTORY REUSE: Inspect "existing_dir_profiles" (path, samples, exts). Reuse matching existing depth-1 or depth-2 folders instead of creating synonym duplicates, respect strict topic scope on narrow subfolders and "outlier": true folders, and NEVER force files into unrelated or generic placeholder folders ("generic": true).
+   * %s`, convGuidance)
 		}
 	}
 

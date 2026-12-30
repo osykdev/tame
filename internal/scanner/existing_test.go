@@ -26,6 +26,8 @@ func TestScanProfilesDepth1And2ProtectsReposAndDetectsNumberedConvention(t *test
 	mustWrite("02_FINANCE/Receipts/apple_receipt.pdf")
 	mustWrite("02_FINANCE/Tax/tax_2025.pdf")
 	mustWrite("03_PHOTO/IMG_0001.jpg")
+	// Non-convention outlier folder alongside 01_..03_ trunks
+	mustWrite("stitch/mockup.fig")
 	// Code repository -> MUST be marked Protected and excluded from reusable profiles
 	mustWrite("my-webapp/package.json")
 	mustWrite("my-webapp/index.ts")
@@ -53,6 +55,12 @@ func TestScanProfilesDepth1And2ProtectsReposAndDetectsNumberedConvention(t *test
 	}
 	if p, ok := byPath["새 폴더"]; !ok || !p.IsGeneric {
 		t.Fatalf("expected '새 폴더' marked IsGeneric=true, got %+v (ok=%v)", p, ok)
+	}
+	if p, ok := byPath["stitch"]; !ok || !p.IsOutlier {
+		t.Fatalf("expected non-convention folder 'stitch' marked IsOutlier=true, got %+v (ok=%v)", p, ok)
+	}
+	if p, ok := byPath["01_WORK"]; !ok || p.IsOutlier {
+		t.Fatalf("expected '01_WORK' NOT marked IsOutlier, got %+v", p)
 	}
 
 	if res.ExistingConvention == nil {

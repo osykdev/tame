@@ -678,7 +678,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			for i, p := range m.plans {
 				cm := make(map[string]bool)
 				if defaultCollapse {
-					for _, d := range allTreeDirs(p) {
+					// Keep depth-1 parent folders that have child subfolders EXPANDED by default
+					// so 2-depth trees (e.g. Nested Tree, Match Existing) reveal their full structure immediately!
+					for _, d := range leafTreeDirs(p) {
 						cm[d] = true
 					}
 				}
