@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
@@ -43,12 +44,58 @@ type folderPickerState struct {
 }
 
 type historyViewState struct {
+	allTxs        []*history.Transaction
 	txs           []*history.Transaction
 	cursor        int
+	filtering     bool
+	filterQuery   string
 	confirmModTx  *history.Transaction
 	confirmModCnt int
 	notice        string
 	noticeIsErr   bool
+}
+
+func (m *Model) refreshHomeSummary() {
+	m.lastRunSummary = ""
+	m.undoableCount = 0
+	if m.opts.Store == nil {
+		return
+	}
+	txs, err := m.opts.Store.List(20)
+	if err != nil || len(txs) == 0 {
+		return
+	}
+	for _, tx := range txs {
+		if tx.Status == history.StatusApplied || tx.Status == history.StatusPartial {
+			m.undoableCount++
+		}
+	}
+	latest := txs[0]
+	if latest != nil {
+		ago := formatRelativeTime(latest.Timestamp)
+		m.lastRunSummary = fmt.Sprintf("Last run: %s · %d files · %s (%s)",
+			displayShortPath(latest.Root), len(latest.Moves), ago, latest.Status)
+	}
+}
+
+func formatRelativeTime(ts time.Time) string {
+	if ts.IsZero() {
+		return "recently"
+	}
+	d := time.Since(ts)
+	if d < 0 {
+		d = 0
+	}
+	switch {
+	case d < time.Minute:
+		return "just now"
+	case d < time.Hour:
+		return fmt.Sprintf("%dm ago", int(d.Minutes()))
+	case d < 24*time.Hour:
+		return fmt.Sprintf("%dh ago", int(d.Hours()))
+	default:
+		return fmt.Sprintf("%dd ago", int(d.Hours()/24))
+	}
 }
 
 func (m Model) homeMenuItems() []homeMenuItem {
@@ -70,7 +117,7 @@ func (m Model) homeMenuItems() []homeMenuItem {
 		{
 			id:    "history",
 			label: "History & Undo",
-			desc:  "Review past transactions and roll back safely",
+			desc:  m.historyMenuDesc(),
 		},
 		{
 			id:    "settings",
@@ -83,6 +130,13 @@ func (m Model) homeMenuItems() []homeMenuItem {
 			desc:  "Exit tame",
 		},
 	}
+}
+
+func (m Model) historyMenuDesc() string {
+	if m.undoableCount > 0 {
+		return fmt.Sprintf("Review past transactions · %d undoable", m.undoableCount)
+	}
+	return "Review past transactions and roll back safely"
 }
 
 func (m Model) handleHomeKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
@@ -175,6 +229,8 @@ func (m Model) viewHome() string {
 
 	if m.homeNotice != "" {
 		b.WriteString("  " + m.theme.statusOK.Render(m.homeNotice) + "\n\n")
+	} else if m.lastRunSummary != "" {
+		b.WriteString("  " + m.theme.dimText.Render(truncateStr(m.lastRunSummary, max(36, m.width-4))) + "\n\n")
 	}
 
 	items := m.homeMenuItems()
@@ -697,18 +753,71 @@ func (m *Model) enterHistoryView() {
 	m.state = StateHistory
 	m.histView = historyViewState{}
 	if m.opts.Store != nil {
-		txs, err := m.opts.Store.List(20)
+		txs, err := m.opts.Store.List(50)
 		if err != nil {
 			m.histView.notice = err.Error()
 			m.histView.noticeIsErr = true
 			return
 		}
-		m.histView.txs = txs
+		m.histView.allTxs = txs
+		m.applyHistoryFilter()
+	}
+}
+
+func (m *Model) applyHistoryFilter() {
+	q := strings.ToLower(strings.TrimSpace(m.histView.filterQuery))
+	if q == "" {
+		m.histView.txs = m.histView.allTxs
+	} else {
+		filtered := make([]*history.Transaction, 0, len(m.histView.allTxs))
+		for _, tx := range m.histView.allTxs {
+			if strings.Contains(strings.ToLower(tx.ID), q) ||
+				strings.Contains(strings.ToLower(displayNFC(tx.Root)), q) ||
+				strings.Contains(strings.ToLower(string(tx.Status)), q) {
+				filtered = append(filtered, tx)
+			}
+		}
+		m.histView.txs = filtered
+	}
+	if m.histView.cursor >= len(m.histView.txs) {
+		m.histView.cursor = max(0, len(m.histView.txs)-1)
 	}
 }
 
 func (m Model) handleHistoryKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	key := msg.String()
+
+	if m.histView.filtering {
+		switch key {
+		case "esc":
+			m.histView.filtering = false
+			m.histView.filterQuery = ""
+			m.input.Blur()
+			m.applyHistoryFilter()
+			return m, nil
+		case "enter":
+			m.histView.filtering = false
+			m.input.Blur()
+			return m, nil
+		case "up":
+			if m.histView.cursor > 0 {
+				m.histView.cursor--
+			}
+			return m, nil
+		case "down":
+			if m.histView.cursor < len(m.histView.txs)-1 {
+				m.histView.cursor++
+			}
+			return m, nil
+		default:
+			var cmd tea.Cmd
+			m.input, cmd = m.input.Update(msg)
+			m.histView.filterQuery = m.input.Value()
+			m.histView.cursor = 0
+			m.applyHistoryFilter()
+			return m, cmd
+		}
+	}
 
 	if m.histView.confirmModTx != nil {
 		switch key {
@@ -735,8 +844,24 @@ func (m Model) handleHistoryKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 	switch key {
 	case "esc", "q":
+		if key == "esc" && m.histView.filterQuery != "" {
+			m.histView.filterQuery = ""
+			m.applyHistoryFilter()
+			return m, nil
+		}
 		m.state = StateHome
+		m.refreshHomeSummary()
 		return m, m.startLogoTick()
+	case "/":
+		if len(m.histView.allTxs) > 0 {
+			m.histView.filtering = true
+			m.input.EchoMode = textinput.EchoNormal
+			m.input.Placeholder = "filter by folder path, tx ID, or status"
+			m.input.SetValue(m.histView.filterQuery)
+			m.input.Focus()
+			return m, textinput.Blink
+		}
+		return m, nil
 	case "up", "k":
 		if m.histView.cursor > 0 {
 			m.histView.cursor--
@@ -798,11 +923,9 @@ func (m *Model) refreshHistoryList() {
 	if m.opts.Store == nil {
 		return
 	}
-	if txs, err := m.opts.Store.List(20); err == nil {
-		m.histView.txs = txs
-		if m.histView.cursor >= len(txs) {
-			m.histView.cursor = max(0, len(txs)-1)
-		}
+	if txs, err := m.opts.Store.List(50); err == nil {
+		m.histView.allTxs = txs
+		m.applyHistoryFilter()
 	}
 }
 
@@ -814,10 +937,27 @@ func (m Model) viewHistory() string {
 	boxW := min(88, max(54, m.width-4))
 	var content strings.Builder
 
+	if m.histView.filtering {
+		content.WriteString(m.theme.paneTitle.Render("Filter: ") + m.input.View() + "\n\n")
+	} else if m.histView.filterQuery != "" {
+		content.WriteString(m.theme.renameBadge.Render(fmt.Sprintf("Filter: %q (%d/%d)  —  [/] edit  [esc] clear", m.histView.filterQuery, len(m.histView.txs), len(m.histView.allTxs))) + "\n\n")
+	}
+
 	if len(m.histView.txs) == 0 {
-		content.WriteString(m.theme.dimText.Render("No transactions recorded yet."))
+		if m.histView.filterQuery != "" {
+			content.WriteString(m.theme.dimText.Render("No matching transactions."))
+		} else {
+			content.WriteString(m.theme.dimText.Render("No transactions recorded yet."))
+		}
 	} else {
-		for i, tx := range m.histView.txs {
+		maxRows := min(len(m.histView.txs), 12)
+		start := 0
+		if m.histView.cursor >= maxRows {
+			start = m.histView.cursor - maxRows + 1
+		}
+		end := min(len(m.histView.txs), start+maxRows)
+		for i := start; i < end; i++ {
+			tx := m.histView.txs[i]
 			prefix := "  "
 			if i == m.histView.cursor {
 				prefix = "▸ "
@@ -833,7 +973,7 @@ func (m Model) viewHistory() string {
 				tx.ID,
 				statusStyle.Render(fmt.Sprintf("%-8s", tx.Status)),
 				len(tx.Moves),
-				m.theme.dimText.Render(truncateStr(tx.Root, max(16, boxW-48))),
+				m.theme.dimText.Render(truncateStr(displayShortPath(tx.Root), max(16, boxW-48))),
 			)
 			if i == m.histView.cursor {
 				line = m.theme.cursorRow.Render(line)
@@ -875,6 +1015,10 @@ func (m Model) viewHistory() string {
 		b.WriteString("\n  " + st.Render(m.histView.notice) + "\n")
 	}
 
-	b.WriteString("\n  " + m.theme.helpBar.Render("[↑/↓] move   [u/enter] undo selected   [esc] back to menu") + "\n")
+	if m.histView.filtering {
+		b.WriteString("\n  " + m.theme.helpBar.Render("[type] filter    [↑/↓] move    [enter] apply    [esc] clear") + "\n")
+	} else {
+		b.WriteString("\n  " + m.theme.helpBar.Render("[↑/↓] move    [/] filter    [u/enter] undo selected    [esc] back to menu") + "\n")
+	}
 	return b.String()
 }

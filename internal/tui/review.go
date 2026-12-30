@@ -29,9 +29,18 @@ func (m Model) handleReviewKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m.handleSearchKey(msg)
 	case modeApplyConfirm:
 		return m.handleApplyConfirmKey(msg)
+	case modeHelp:
+		switch msg.String() {
+		case "?", "esc", "enter", "q":
+			m.mode = modeNormal
+		}
+		return m, nil
 	}
 
 	switch msg.String() {
+	case "?":
+		m.mode = modeHelp
+		return m, nil
 	case "q":
 		return m, tea.Quit
 	case "esc":
@@ -469,6 +478,139 @@ func (m Model) handleApplyConfirmKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+func (m Model) handleReviewMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
+	if m.mode == modeHelp {
+		if msg.Action == tea.MouseActionPress && msg.Button == tea.MouseButtonLeft {
+			m.mode = modeNormal
+		}
+		return m, nil
+	}
+	if m.mode != modeNormal || m.scan == nil {
+		return m, nil
+	}
+
+	isWide := m.width >= 100
+	vis := m.paneVisibleLines()
+
+	// Wide layout geometry:
+	// y=0: header, y=1: top border, y=2: pane title/tabs row, y=3..3+vis-1: list rows.
+	// x: MarginLeft(2) + leftBox(leftW+2) + gap(1) + rightBox(rightW+2).
+	avail := max(86, m.width-7)
+	leftW := avail * 44 / 100
+	leftBoxEndX := 2 + leftW + 2 // exclusive x end of left box
+	rightBoxStartX := leftBoxEndX + 1
+
+	overBefore := isWide && msg.X >= 2 && msg.X < leftBoxEndX
+	overAfter := (isWide && msg.X >= rightBoxStartX) || (!isWide && m.focus == paneAfter)
+	if !isWide && m.focus == paneBefore {
+		overBefore = true
+		overAfter = false
+	}
+
+	switch msg.Button {
+	case tea.MouseButtonWheelUp:
+		if overAfter {
+			if m.afterCursor > 0 {
+				m.afterCursor = max(0, m.afterCursor-3)
+				m.syncBeforeFromAfter()
+				m.adjustScroll()
+			}
+		} else if overBefore {
+			if m.beforeCursor > 0 {
+				m.beforeCursor = max(0, m.beforeCursor-3)
+				m.syncAfterFromBefore()
+				m.adjustScroll()
+			}
+		}
+		return m, nil
+
+	case tea.MouseButtonWheelDown:
+		if overAfter {
+			if len(m.afterRows) > 0 {
+				m.afterCursor = min(len(m.afterRows)-1, m.afterCursor+3)
+				m.syncBeforeFromAfter()
+				m.adjustScroll()
+			}
+		} else if overBefore {
+			if len(m.scan.Entries) > 0 {
+				m.beforeCursor = min(len(m.scan.Entries)-1, m.beforeCursor+3)
+				m.syncAfterFromBefore()
+				m.adjustScroll()
+			}
+		}
+		return m, nil
+
+	case tea.MouseButtonLeft:
+		if msg.Action != tea.MouseActionPress {
+			return m, nil
+		}
+		titleRowY := 2
+		contentStartY := 3
+		if !isWide {
+			titleRowY = 3
+			contentStartY = 4
+		}
+
+		// Clicking strategy tabs in After pane header switches strategy immediately!
+		if overAfter && msg.Y == titleRowY && len(m.plans) > 1 {
+			relX := msg.X - (rightBoxStartX + 2)
+			if !isWide {
+				relX = msg.X - 4
+			}
+			col := lipgloss.Width("After · ")
+			for i, p := range m.plans {
+				lbl := fmt.Sprintf("%d/%d %s", i+1, len(m.plans), p.Title)
+				if i == m.activePlanIdx {
+					lbl = "[" + lbl + "]"
+				}
+				w := lipgloss.Width(lbl)
+				if relX >= col && relX < col+w {
+					if i != m.activePlanIdx {
+						m.switchPlan(i)
+					}
+					return m, nil
+				}
+				col += w + 2
+			}
+			return m, nil
+		}
+
+		// Clicking content rows selects item (and toggles fold on folder rows in After).
+		rowOff := msg.Y - contentStartY
+		if rowOff < 0 || rowOff >= vis {
+			return m, nil
+		}
+		if overAfter {
+			idx := m.afterOffset + rowOff
+			if idx >= 0 && idx < len(m.afterRows) {
+				m.focus = paneAfter
+				m.afterCursor = idx
+				row := m.afterRows[idx]
+				if row.isFolder {
+					m.collapsed[row.dir] = !m.collapsed[row.dir]
+					m.rebuildAfterRows()
+					if m.collapsed[row.dir] {
+						m.selectFolderRow(row.dir)
+					}
+				} else {
+					m.syncBeforeFromAfter()
+				}
+				m.adjustScroll()
+			}
+		} else if overBefore {
+			idx := m.beforeOffset + rowOff
+			if idx >= 0 && idx < len(m.scan.Entries) {
+				m.focus = paneBefore
+				m.beforeCursor = idx
+				m.syncAfterFromBefore()
+				m.adjustScroll()
+			}
+		}
+		return m, nil
+	}
+	return m, nil
+}
+
 func (m Model) handleEditFileKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch msg.String() {
 	case "esc":
@@ -670,25 +812,36 @@ func (m *Model) rebuildOpIndexes() {
 	if m.plan == nil {
 		m.opByID = nil
 		m.opByFrom = nil
+		m.sizeByRel = nil
 		m.folderCounts = nil
 		m.folderStaged = nil
 		m.folderRenamed = nil
+		m.folderBytes = nil
 		return
 	}
 	n := len(m.plan.Operations)
 	m.opByID = make(map[string]*planner.Operation, n)
 	m.opByFrom = make(map[string]*planner.Operation, n)
+	m.sizeByRel = make(map[string]int64, n)
+	if m.scan != nil {
+		for _, e := range m.scan.Entries {
+			m.sizeByRel[e.RelPath] = e.SizeBytes
+		}
+	}
 	m.folderCounts = make(map[string]int)
 	m.folderStaged = make(map[string]int)
 	m.folderRenamed = make(map[string]int)
+	m.folderBytes = make(map[string]int64)
 	for i := range m.plan.Operations {
 		op := &m.plan.Operations[i]
 		m.opByID[op.ID] = op
 		m.opByFrom[op.From] = op
+		sz := m.sizeByRel[op.From]
 		isStaged := op.Selected && op.Status == planner.StatusValid
 		isRenamed := isStaged && planner.IsRenamed(*op)
 		for _, anc := range dirAncestors(planner.DestDir(op.To)) {
 			m.folderCounts[anc]++
+			m.folderBytes[anc] += sz
 			if isStaged {
 				m.folderStaged[anc]++
 			}
@@ -975,6 +1128,9 @@ func (m Model) findOpByFrom(rel string) *planner.Operation {
 }
 
 func (m Model) viewReview() string {
+	if m.mode == modeHelp {
+		return m.viewReviewHelpOverlay()
+	}
 	var b strings.Builder
 	stagedValid, stagedBlocked, totalActionable := m.plan.Stats()
 
@@ -1118,32 +1274,60 @@ func (m Model) viewReview() string {
 		b.WriteString("  " + m.theme.statusWarn.Render("⚠ "+truncateStr(m.plan.Warnings[0], max(30, m.width-6))) + "\n")
 	}
 
-	exitHint := "[q] quit"
-	if m.launchedFromHome {
-		exitHint = "[esc] menu  [q] quit"
-	}
-	help := "[↑/↓] move  [space] toggle  [e] edit  [/] find  [f] renamed  [c/C] fold  [r] re-plan  [enter] apply  " + exitHint
+	help := "[↑/↓] move    [space] toggle    [c] fold    [/] find    [enter] apply    [?] keys"
 	if len(m.plans) > 1 {
-		full := fmt.Sprintf("[←/→ 1-3] plan  [↑/↓] move  [space] toggle  [/] find  [f] renamed  [e] edit  [c/C] fold  [enter] apply  %s", exitHint)
-		if lipgloss.Width(full) <= max(30, m.width-4) {
-			help = full
-		} else {
-			compactExit := "[q] quit"
-			if m.launchedFromHome {
-				compactExit = "[esc] menu [q] quit"
-			}
-			help = fmt.Sprintf("[1-3/←→] plan [↑/↓] move [space] toggle [/] find [f] renamed [e] edit [c/C] fold [enter] apply %s", compactExit)
-		}
+		help = "[←/→] plan    [space] toggle    [c] fold    [/] find    [enter] apply    [?] keys"
 	}
 	switch m.mode {
 	case modeEditFile, modeEditFolder, modeReplanInput:
-		help = "[enter] confirm  [esc] cancel"
+		help = "[enter] confirm    [esc] cancel"
 	case modeSearch:
-		help = "[type] filter live  [↑/↓] move  [enter] keep filter  [esc] clear"
+		help = "[type] filter live    [↑/↓] move    [enter] keep filter    [esc] clear"
 	case modeApplyConfirm:
-		help = "[enter/y] apply staged moves  [esc/n] cancel"
+		help = "[enter/y] apply staged moves    [esc/n] cancel"
 	}
 	b.WriteString("  " + m.theme.helpBar.Render(truncateStr(help, max(30, m.width-4))) + "\n")
+	return b.String()
+}
+
+func (m Model) viewReviewHelpOverlay() string {
+	var b strings.Builder
+	b.WriteString("\n")
+	b.WriteString("  " + m.theme.title.Render("tame") + " " + m.theme.dimText.Render("·") + " " + m.theme.paneTitle.Render("Keyboard & Mouse Shortcuts") + "\n\n")
+
+	boxW := min(78, max(54, m.width-4))
+	innerW := boxW - 2
+	sec := m.theme.dimText.Bold(true)
+	row := func(k, desc string) string {
+		const kw = 18
+		pad := max(2, kw-lipgloss.Width(k))
+		return "  " + m.theme.paneTitle.Render(k) + strings.Repeat(" ", pad) + truncateStr(desc, max(16, innerW-kw-2))
+	}
+
+	lines := []string{
+		sec.Render("NAVIGATION & VIEW"),
+		row("←/→  or  1 / 2 / 3", "Switch between the 3 proposed organization strategies"),
+		row("↑/↓  or  Wheel", "Move cursor / scroll (Before & After stay synchronized)"),
+		row("PgUp / PgDn", "Jump-scroll long lists (Ctrl+U/D, Home/End)"),
+		row("Tab", "Switch focus between After and Before panes"),
+		row("c  /  C  /  Click", "Collapse or expand one folder (c/click) or all folders (C)"),
+		"",
+		sec.Render("FILTER & INSPECT"),
+		row("/", "Live search by original filename, renamed name, or folder"),
+		row("f", "Toggle renamed-only filter (quickly inspect Smart Renames)"),
+		row("Esc", "Clear active filter, or return to Home menu"),
+		"",
+		sec.Render("STAGE, EDIT & APPLY"),
+		row("Space  /  a", "Toggle file or folder subtree (Space), or toggle all (a)"),
+		row("e", "Edit destination folder, smart-renamed path, or folder name"),
+		row("x", "Keep original filename on a smart-renamed file (toggle)"),
+		row("r", "Refine the active strategy with a follow-up prompt"),
+		row("Enter", "Open 1-step confirmation to apply staged moves atomically"),
+	}
+
+	box := m.theme.activeBorder.Width(boxW).Render(strings.Join(lines, "\n"))
+	b.WriteString(lipgloss.NewStyle().MarginLeft(2).Render(box) + "\n\n")
+	b.WriteString("  " + m.theme.helpBar.Render("[?/esc/enter] close shortcuts") + "\n")
 	return b.String()
 }
 
@@ -1158,6 +1342,24 @@ func (m Model) renderBeforePane(innerW int, vis int) string {
 		beforeHeader = fmt.Sprintf("Before (current · %d/%d)", m.beforeCursor+1, len(m.scan.Entries))
 	}
 	lines = append(lines, titleStyle.Render(truncateStr(beforeHeader, innerW)))
+
+	// Determine if After currently focuses a folder so matching Before files get a subtle accent link.
+	focusedAfterDir := ""
+	if m.focus == paneAfter && len(m.afterRows) > 0 && m.afterCursor < len(m.afterRows) {
+		if r := m.afterRows[m.afterCursor]; r.isFolder {
+			focusedAfterDir = r.dir
+		}
+	}
+	inFocusedFolder := func(op *planner.Operation) bool {
+		if op == nil || focusedAfterDir == "" {
+			return false
+		}
+		d := planner.DestDir(op.To)
+		if focusedAfterDir == "." {
+			return d == "."
+		}
+		return d == focusedAfterDir || strings.HasPrefix(d, focusedAfterDir+"/")
+	}
 
 	start := m.beforeOffset
 	end := min(len(m.scan.Entries), start+vis)
@@ -1174,6 +1376,7 @@ func (m Model) renderBeforePane(innerW int, vis int) string {
 		}
 
 		op := m.findOpByFrom(e.RelPath)
+		linked := inFocusedFolder(op)
 		markerPlain := " "
 		markerStyled := " "
 		if op != nil && op.Selected && op.Status == planner.StatusValid {
@@ -1186,14 +1389,24 @@ func (m Model) renderBeforePane(innerW int, vis int) string {
 				markerStyled = st.Render(markerPlain)
 			} else {
 				markerPlain = "→"
-				markerStyled = markerPlain
 				if isActiveCur {
 					markerStyled = m.theme.cursorRow.Render(markerPlain)
+				} else if linked {
+					markerStyled = m.theme.paneTitle.Render(markerPlain)
+				} else {
+					markerStyled = markerPlain
 				}
 			}
 		} else if op != nil && (op.Status == planner.StatusConflict || op.Status == planner.StatusInvalid) {
 			markerPlain = "!"
 			st := m.theme.conflictBadge
+			if isActiveCur {
+				st = st.Background(m.theme.highlightBg)
+			}
+			markerStyled = st.Render(markerPlain)
+		} else if op != nil && !op.Selected && op.Status != planner.StatusNoOp {
+			markerPlain = "·"
+			st := m.theme.dimText
 			if isActiveCur {
 				st = st.Background(m.theme.highlightBg)
 			}
@@ -1315,17 +1528,26 @@ func (m Model) renderAfterPane(innerW int, vis int) string {
 			}
 			count := m.countFolderOps(row.dir)
 			renCount := m.countFolderRenamed(row.dir)
+			fBytes := m.folderBytes[row.dir]
 			isExisting := m.isExistingDir(row.dir)
 
 			rowStyle := m.theme.folderRow
+			dimStyle := m.theme.dimText
 			renStyle := m.theme.renameBadge
 			exStyle := m.theme.statusOK
 			if isActiveCur {
 				rowStyle = rowStyle.Background(m.theme.highlightBg)
+				dimStyle = dimStyle.Background(m.theme.highlightBg)
 				renStyle = renStyle.Background(m.theme.highlightBg)
 				exStyle = exStyle.Background(m.theme.highlightBg)
 			}
 
+			sizePlain := ""
+			sizeRendered := ""
+			if fBytes > 0 {
+				sizePlain = " · " + formatBytes(fBytes)
+				sizeRendered = dimStyle.Render(sizePlain)
+			}
 			exPlain := ""
 			exRendered := ""
 			if isExisting {
@@ -1333,27 +1555,29 @@ func (m Model) renderAfterPane(innerW int, vis int) string {
 				exRendered = rowStyle.Render(" ") + exStyle.Render("[existing]")
 			}
 
+			headPlain := fmt.Sprintf("%s%s%s %s", prefix, indent, caret, label)
 			if renCount > 0 {
-				suffixPlain := fmt.Sprintf(" (%d · %d renamed)%s", count, renCount, exPlain)
-				headPlain := fmt.Sprintf("%s%s%s %s", prefix, indent, caret, label)
-				if lipgloss.Width(headPlain)+lipgloss.Width(suffixPlain) <= innerW {
-					leftTxt := fmt.Sprintf("%s%s%s %s (%d · ", prefix, indent, caret, label, count)
-					renTxt := fmt.Sprintf("%d renamed", renCount)
-					line = rowStyle.Render(leftTxt) + renStyle.Render(renTxt) + rowStyle.Render(")") + exRendered
+				// Prefer full form with size if it fits cleanly; gracefully drop size first on narrow panes.
+				fullPlain := fmt.Sprintf("%s (%d%s · %d renamed)%s", headPlain, count, sizePlain, renCount, exPlain)
+				noSizePlain := fmt.Sprintf("%s (%d · %d renamed)%s", headPlain, count, renCount, exPlain)
+				renTxt := fmt.Sprintf("%d renamed", renCount)
+				if lipgloss.Width(fullPlain) <= innerW {
+					line = rowStyle.Render(fmt.Sprintf("%s (%d", headPlain, count)) + sizeRendered + rowStyle.Render(" · ") + renStyle.Render(renTxt) + rowStyle.Render(")") + exRendered
+				} else if lipgloss.Width(noSizePlain) <= innerW {
+					line = rowStyle.Render(fmt.Sprintf("%s (%d · ", headPlain, count)) + renStyle.Render(renTxt) + rowStyle.Render(")") + exRendered
 				} else {
-					raw := fmt.Sprintf("%s%s%s %s (%d · %d renamed)%s", prefix, indent, caret, label, count, renCount, exPlain)
-					line = rowStyle.Render(truncateStr(raw, innerW))
-				}
-			} else if isExisting {
-				basePlain := fmt.Sprintf("%s%s%s %s (%d)", prefix, indent, caret, label, count)
-				if lipgloss.Width(basePlain)+lipgloss.Width(exPlain) <= innerW {
-					line = rowStyle.Render(basePlain) + exRendered
-				} else {
-					line = rowStyle.Render(truncateStr(basePlain+exPlain, innerW))
+					line = rowStyle.Render(truncateStr(noSizePlain, innerW))
 				}
 			} else {
-				raw := fmt.Sprintf("%s%s%s %s (%d)", prefix, indent, caret, label, count)
-				line = rowStyle.Render(truncateStr(raw, innerW))
+				fullPlain := fmt.Sprintf("%s (%d%s)%s", headPlain, count, sizePlain, exPlain)
+				noSizePlain := fmt.Sprintf("%s (%d)%s", headPlain, count, exPlain)
+				if lipgloss.Width(fullPlain) <= innerW {
+					line = rowStyle.Render(fmt.Sprintf("%s (%d", headPlain, count)) + sizeRendered + rowStyle.Render(")") + exRendered
+				} else if lipgloss.Width(noSizePlain) <= innerW {
+					line = rowStyle.Render(fmt.Sprintf("%s (%d)", headPlain, count)) + exRendered
+				} else {
+					line = rowStyle.Render(truncateStr(noSizePlain, innerW))
+				}
 			}
 		} else {
 			op := m.findOp(row.opID)
@@ -1392,6 +1616,9 @@ func (m Model) renderAfterPane(innerW int, vis int) string {
 			case op.UserEdited:
 				badgeRaw = " [edited]"
 				badgeStyled = " " + withCurBg(m.theme.editedBadge).Render("[edited]")
+			case m.scan != nil && m.scan.Duplicates[op.From] != "":
+				badgeRaw = " [dup]"
+				badgeStyled = " " + withCurBg(m.theme.statusWarn).Render("[dup]")
 			}
 
 			fixedW := lipgloss.Width(prefix) + len(indent) + 4 + lipgloss.Width(badgeRaw)
@@ -1551,6 +1778,11 @@ func (m Model) currentDetailLine() string {
 	}
 	if op := m.findOp(row.opID); op != nil {
 		detail := formatOpDetail(op)
+		if m.scan != nil {
+			if orig, isDup := m.scan.Duplicates[op.From]; isDup && orig != "" {
+				detail = fmt.Sprintf("exact duplicate of %s  ·  %s", displayNFC(orig), detail)
+			}
+		}
 		if planner.AllowFileRename(op.From, m.opts.PlanOpts) {
 			if planner.IsRenamed(*op) {
 				detail += "  —  [x] keep original name  [e] edit"

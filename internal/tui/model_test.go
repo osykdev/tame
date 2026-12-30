@@ -823,15 +823,15 @@ func TestNestedTreeIndentationIndependentCollapseAndParentActions(t *testing.T) 
 	}
 
 	view := m.View()
-	// Parent shows aggregate count (3 · 1 renamed), child shows segment name without duplicating parent prefix!
-	if !strings.Contains(view, "금융·주거/ (3 · 1 renamed)") {
-		t.Fatalf("expected parent aggregate count in tree view:\n%s", view)
+	// Parent shows aggregate count + size + renamed count, child shows segment name without duplicating parent prefix!
+	if !strings.Contains(view, "금융·주거/ (3 · 9 B · 1 renamed)") {
+		t.Fatalf("expected parent aggregate count and size in tree view:\n%s", view)
 	}
 	if strings.Contains(view, "금융·주거/거래·대출/") {
 		t.Fatalf("expected nested child folder rendered as indented segment '거래·대출/', not flattened '금융·주거/거래·대출/':\n%s", view)
 	}
-	if !strings.Contains(view, "거래·대출/ (2 · 1 renamed)") || !strings.Contains(view, "보험·세금/ (1)") {
-		t.Fatalf("expected indented child folders with their own counts:\n%s", view)
+	if !strings.Contains(view, "거래·대출/ (2 · 6 B · 1 renamed)") || !strings.Contains(view, "보험·세금/ (1 · 3 B)") {
+		t.Fatalf("expected indented child folders with their own counts and sizes:\n%s", view)
 	}
 
 	// Verify split-pane border alignment with nested indented Korean folders
@@ -1133,5 +1133,112 @@ func TestExistingDirsPreflightToggleAndReviewExistingBadge(t *testing.T) {
 	}
 	if strings.Contains(revView, "04_HEALTH/ (1) [existing]") {
 		t.Fatalf("new folder 04_HEALTH/ should NOT have [existing] badge:\n%s", revView)
+	}
+}
+
+func TestHelpOverlayMouseControlsProgressCardsDupBadgeAndHistorySearch(t *testing.T) {
+	root := t.TempDir()
+	_ = os.WriteFile(filepath.Join(root, "계약서.pdf"), []byte("identical-bytes-0123456789"), 0o644)
+	_ = os.WriteFile(filepath.Join(root, "계약서 (1).pdf"), []byte("identical-bytes-0123456789"), 0o644)
+
+	prov := &fakeProvider{
+		resp: &llm.PlanResponse{
+			Options: []llm.PlanOption{
+				{
+					Title:   "By Topic",
+					Summary: "Topic grouping",
+					Operations: []planner.RawOperation{
+						{From: "계약서.pdf", To: "문서/계약서.pdf", Reason: "contract"},
+						{From: "계약서 (1).pdf", To: "문서/계약서 (1).pdf", Reason: "contract"},
+					},
+				},
+				{
+					Title:   "Numbered",
+					Summary: "Numbered grouping",
+					Operations: []planner.RawOperation{
+						{From: "계약서.pdf", To: "01_문서/계약서.pdf", Reason: "contract"},
+						{From: "계약서 (1).pdf", To: "01_문서/계약서 (1).pdf", Reason: "contract"},
+					},
+				},
+			},
+		},
+	}
+
+	store := history.NewStore(t.TempDir())
+	_ = store.Save(&history.Transaction{
+		ID:     "20261230-100000-aaaa",
+		Root:   "/tmp/alpha-folder",
+		Status: history.StatusApplied,
+		Moves:  []history.RecordedMove{{From: "a.pdf", To: "docs/a.pdf"}},
+	})
+	_ = store.Save(&history.Transaction{
+		ID:     "20261230-110000-bbbb",
+		Root:   "/tmp/beta-folder",
+		Status: history.StatusReverted,
+		Moves:  []history.RecordedMove{{From: "b.pdf", To: "docs/b.pdf"}},
+	})
+
+	// 1. Home shows last run summary & undoable count, and History '/' filters live!
+	hm := NewModel(Options{
+		StartMode:     StartHome,
+		Store:         store,
+		EndpointLabel: "openai/gpt-6-luna",
+	})
+	homeView := hm.View()
+	if !strings.Contains(homeView, "Last run:") || !strings.Contains(homeView, "1 undoable") {
+		t.Fatalf("expected Last run summary and undoable count on Home:\n%s", homeView)
+	}
+	hm.enterHistoryView()
+	next, _ := hm.Update(keyMsg("/"))
+	hm = next.(Model)
+	hm = typeString(hm, "alpha")
+	if len(hm.histView.txs) != 1 || hm.histView.txs[0].Root != "/tmp/alpha-folder" {
+		t.Fatalf("expected History '/' filter to match 1 alpha tx, got %+v", hm.histView.txs)
+	}
+
+	// 2. Scan -> Planning card -> Review: verify [dup] badge, folder size, slim footer, '?' overlay & mouse wheel!
+	m := NewModel(Options{
+		TargetPath:    root,
+		ScanOpts:      scanner.Options{},
+		PlanOpts:      planner.DefaultOptions(),
+		Provider:      prov,
+		EndpointLabel: "openai/gpt-6-luna",
+		Store:         store,
+	})
+	next, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
+	m = next.(Model)
+	next, _ = m.Update(m.scanCmd()())
+	m = next.(Model)
+	next, _ = m.Update(keyMsg("enter"))
+	m = next.(Model)
+	planView := m.View()
+	if !strings.Contains(planView, "Scanned 2 files") || !strings.Contains(planView, "█") {
+		t.Fatalf("expected Planning progress card with checklist and progress bar:\n%s", planView)
+	}
+
+	next, _ = m.Update(m.planCmd("", false)())
+	m = next.(Model)
+	revView := m.View()
+	if !strings.Contains(revView, "[dup]") || !strings.Contains(revView, "52 B") || !strings.Contains(revView, "[?] keys") {
+		t.Fatalf("expected [dup] badge, folder byte size (52 B), and slim '[?] keys' footer:\n%s", revView)
+	}
+
+	// Press '?' to open shortcuts overlay, then Esc to close
+	next, _ = m.Update(keyMsg("?"))
+	m = next.(Model)
+	if m.mode != modeHelp || !strings.Contains(m.View(), "Keyboard & Mouse Shortcuts") {
+		t.Fatalf("expected '?' to open shortcuts overlay, mode=%v view:\n%s", m.mode, m.View())
+	}
+	next, _ = m.Update(keyMsg("esc"))
+	m = next.(Model)
+	if m.mode != modeNormal {
+		t.Fatalf("expected Esc to close shortcuts overlay, got mode=%v", m.mode)
+	}
+
+	// Mouse wheel down over After moves cursor down
+	next, _ = m.Update(tea.MouseMsg{X: 90, Y: 5, Button: tea.MouseButtonWheelDown})
+	m = next.(Model)
+	if m.afterCursor == 0 {
+		t.Fatalf("expected mouse wheel down over After pane to advance afterCursor")
 	}
 }

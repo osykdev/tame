@@ -284,6 +284,13 @@ func runHeadless(
 		deepHints = peek.ExtractBatch(scan)
 	}
 
+	var styleMem []string
+	if store != nil {
+		if recentTxs, err := store.List(10); err == nil {
+			styleMem = llm.BuildStyleMemory(recentTxs, llm.DefaultMaxStyleMemory)
+		}
+	}
+
 	req := llm.PlanRequest{
 		Scan:               scan,
 		Prompt:             prompt,
@@ -291,6 +298,7 @@ func runHeadless(
 		SmartRename:        planOpts.SmartRename,
 		IgnoreExistingDirs: noReuseExisting,
 		DeepHints:          deepHints,
+		StyleMemory:        styleMem,
 	}
 	estTokens := provider.EstimateTokens(req)
 	if !jsonOut {

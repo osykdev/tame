@@ -1,0 +1,100 @@
+package llm
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/osykdev/tame/internal/history"
+	"github.com/osykdev/tame/internal/planner"
+	"github.com/osykdev/tame/internal/scanner"
+)
+
+func TestBuildStyleMemoryExtractsRecentAppliedPreferencesOnly(t *testing.T) {
+	txs := []*history.Transaction{
+		{
+			ID:     "tx-1",
+			Status: history.StatusReverted, // should be ignored
+			Moves:  []history.RecordedMove{{From: "a.pdf", To: "RevertedDir/a.pdf"}},
+		},
+		{
+			ID:     "tx-2",
+			Status: history.StatusApplied,
+			Moves: []history.RecordedMove{
+				{From: "KB거래내역_01.pdf", To: "금융·주거/거래·대출/KB거래내역_01.pdf"},
+				{From: "KB거래내역_02.pdf", To: "금융·주거/거래·대출/KB거래내역_02.pdf"},
+				{From: "Docker.dmg", To: "개발·설치/Docker.dmg"},
+			},
+		},
+	}
+
+	mem := BuildStyleMemory(txs, 8)
+	if len(mem) != 2 {
+		t.Fatalf("expected 2 style memory entries, got %+v", mem)
+	}
+	joined := strings.Join(mem, "\n")
+	if strings.Contains(joined, "RevertedDir") {
+		t.Fatalf("reverted transactions must not enter style memory: %s", joined)
+	}
+	if !strings.Contains(joined, "금융·주거/거래·대출") || !strings.Contains(joined, "KB거래내역_01.pdf") {
+		t.Fatalf("expected applied folder preference in style memory, got: %s", joined)
+	}
+}
+
+func TestEnforceSiblingCoLocationKeepsMultiFormatAndVersionPairsTogether(t *testing.T) {
+	root := t.TempDir()
+	files := []string{
+		"풍진검사결과_보고서.pdf",
+		"풍진검사결과_보고서.png",
+		"기말고사_양식(수정중).hwp",
+		"기말고사_양식[읽기 전용].hwp",
+		"1.pdf", // opaque: must NOT be paired with 1.jpg
+		"1.jpg",
+	}
+	for _, f := range files {
+		_ = os.WriteFile(filepath.Join(root, f), []byte("data"), 0o644)
+	}
+
+	scan, err := scanner.Scan(root, scanner.Options{})
+	if err != nil {
+		t.Fatalf("Scan: %v", err)
+	}
+
+	ops := make([]planner.RawOperation, len(scan.Entries))
+	for i, e := range scan.Entries {
+		switch e.RelPath {
+		case "풍진검사결과_보고서.pdf":
+			ops[i] = planner.RawOperation{From: e.RelPath, To: "건강·의료/" + e.RelPath, Reason: "medical doc"}
+		case "풍진검사결과_보고서.png":
+			ops[i] = planner.RawOperation{From: e.RelPath, To: "이미지/" + e.RelPath, Reason: "image"}
+		case "기말고사_양식(수정중).hwp":
+			ops[i] = planner.RawOperation{From: e.RelPath, To: "교육/시험/" + e.RelPath, Reason: "exam"}
+		case "기말고사_양식[읽기 전용].hwp":
+			ops[i] = planner.RawOperation{From: e.RelPath, To: "문서/" + e.RelPath, Reason: "doc"}
+		case "1.pdf":
+			ops[i] = planner.RawOperation{From: e.RelPath, To: "문서/1.pdf", Reason: "pdf"}
+		case "1.jpg":
+			ops[i] = planner.RawOperation{From: e.RelPath, To: "사진/1.jpg", Reason: "photo"}
+		}
+	}
+
+	EnforceSiblingCoLocation(scan, ops)
+
+	byFrom := map[string]string{}
+	for _, op := range ops {
+		byFrom[op.From] = planner.DestDir(op.To)
+	}
+	// Tie between .pdf (priority 3) and .png (priority 1) -> .pdf's folder 건강·의료 wins!
+	if byFrom["풍진검사결과_보고서.png"] != "건강·의료" {
+		t.Errorf("expected 풍진검사결과_보고서.png co-located into 건강·의료, got %s", byFrom["풍진검사결과_보고서.png"])
+	}
+	// Both versions of 기말고사_양식 must land in the exact same folder
+	if byFrom["기말고사_양식(수정중).hwp"] != byFrom["기말고사_양식[읽기 전용].hwp"] {
+		t.Errorf("expected sibling hwp versions in same folder, got %q vs %q", byFrom["기말고사_양식(수정중).hwp"], byFrom["기말고사_양식[읽기 전용].hwp"])
+	}
+	// Opaque 1.pdf and 1.jpg must stay independent
+	if byFrom["1.pdf"] == byFrom["1.jpg"] {
+		t.Errorf("opaque 1.pdf and 1.jpg should NOT be forced into same folder")
+	}
+}

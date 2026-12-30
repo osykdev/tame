@@ -48,8 +48,16 @@ func Extract(absPath string, ext string, maxChars int) string {
 		".csv", ".tsv", ".xml", ".html", ".htm", ".sql", ".log", ".env",
 		".py", ".go", ".js", ".ts", ".jsx", ".tsx", ".sh", ".zsh", ".bash", ".java", ".swift", ".rs", ".rb", ".php", ".css":
 		raw = extractPlainText(absPath, extLow, maxChars)
-	default:
-		return ""
+	}
+
+	// Enrich with macOS download-origin domain (xattr kMDItemWhereFroms — domain only, zero PII).
+	// Especially valuable for scanned/encrypted PDFs, screenshots, archives, and opaque downloads!
+	if srcDomain := extractWhereFromDomain(absPath); srcDomain != "" {
+		if raw == "" {
+			raw = "downloaded from " + srcDomain
+		} else if !strings.Contains(strings.ToLower(raw), srcDomain) {
+			raw = "from " + srcDomain + " · " + raw
+		}
 	}
 
 	if raw == "" {

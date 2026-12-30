@@ -35,13 +35,14 @@ type SkippedEntry struct {
 }
 
 // ScanResult contains the scanned files, existing reusable directories (with depth 1–2 profiles),
-// detected naming convention, and skipped items for a root directory.
+// detected naming convention, exact duplicate copies, and skipped items for a root directory.
 type ScanResult struct {
 	Root                string               `json:"root"`
 	Entries             []FileEntry          `json:"entries"`
 	ExistingDirs        []string             `json:"existing_dirs"`
 	ExistingDirProfiles []ExistingDirProfile `json:"existing_dir_profiles,omitempty"`
 	ExistingConvention  *NamingConvention    `json:"existing_convention,omitempty"`
+	Duplicates          map[string]string    `json:"duplicates,omitempty"` // dupRelPath -> canonical original RelPath
 	Skipped             []SkippedEntry       `json:"skipped"`
 }
 
@@ -139,6 +140,7 @@ func Scan(root string, opts Options) (*ScanResult, error) {
 	})
 
 	profileExistingDirs(absRoot, res)
+	detectExactDuplicates(absRoot, res)
 
 	if len(res.Entries) > maxFiles {
 		return nil, &TooManyFilesError{Count: len(res.Entries), Limit: maxFiles}

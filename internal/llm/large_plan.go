@@ -591,6 +591,14 @@ func (c *OpenAICompatClient) planUnified(ctx context.Context, req PlanRequest) (
 		return nil, err
 	}
 
+	// 7. Sibling Co-Location Guarantee: keep document version/format pairs (e.g. report.pdf + report.png) together.
+	for o := 0; o < numOpts; o++ {
+		if o < len(yearOptMaps) && yearOptMaps[o] != nil {
+			continue
+		}
+		EnforceSiblingCoLocation(req.Scan, optOps[o])
+	}
+
 	// Propagate smart-renamed cryptic basenames from the primary semantic strategy into
 	// deterministic pure-year Timeline options so SmartRename stays consistent across all tabs.
 	if req.SmartRename && len(llmOptIndices) > 0 {
@@ -879,6 +887,7 @@ func buildUnifiedStage1Messages(
 		ExistingDirs          []string                  `json:"existing_dirs,omitempty"`
 		ExistingDirProfiles   []existingDirPayload      `json:"existing_dir_profiles,omitempty"`
 		ExistingConvention    *scanner.NamingConvention `json:"existing_convention,omitempty"`
+		UserStyleMemory       []string                  `json:"user_style_memory,omitempty"`
 		ExtCounts             map[string]int            `json:"ext_counts"`
 		YearCounts            map[int]int               `json:"year_counts"`
 		Clusters              []clusterPayload          `json:"clusters"`
@@ -946,6 +955,7 @@ func buildUnifiedStage1Messages(
 		ExistingDirs:        existingDirs,
 		ExistingDirProfiles: existingProfiles,
 		ExistingConvention:  existingConv,
+		UserStyleMemory:     req.StyleMemory,
 		ExtCounts:           topExtCounts(sum.ExtCounts, 15),
 		YearCounts:          sum.YearCounts,
 		Clusters:            clusters,
@@ -1014,13 +1024,18 @@ func buildUnifiedStage1Messages(
 	deepPeekRule := ""
 	if len(req.DeepHints) > 0 {
 		deepPeekRule = `
-- DEEP CONTENT HINTS ("h"): When field "h" is present on a file, TRUST "h" over generic or numeric filenames (e.g. "Safari.pdf", "1.pdf", "120241218.pdf", "archive.zip") to classify the file accurately by its true subject! Also use "image (non-camera/graphic)" vs "camera photo" to separate quotes/banners/screenshots from real photos.`
+- DEEP CONTENT HINTS ("h"): When field "h" is present on a file, TRUST "h" (including download-origin domains like "from hometax.go.kr" or "from coupang.com") over generic or numeric filenames ("Safari.pdf", "1.pdf", "120241218.pdf", "archive.zip") to classify the file accurately by its true subject! Also use "image (non-camera/graphic)" vs "camera photo" to separate quotes/banners/screenshots from real photos.`
+	}
+	styleMemRule := ""
+	if len(req.StyleMemory) > 0 {
+		styleMemRule = `
+- USER STYLE MEMORY ("user_style_memory"): Past user-approved folder mappings from recent runs. Use them as soft naming/grouping inspiration when similar files appear in THIS folder (never force unrelated files into past folders).`
 	}
 
 	granularityRule := fmt.Sprintf(`- NATURAL GRANULARITY & MUTUALLY EXCLUSIVE FOLDERS (NO ARTIFICIAL FLOOR, UP TO %d FOLDERS):
    * Do NOT force a minimum folder count — if 400 files are genuinely homogeneous (e.g. camera photos), keep them in 1 folder and NEVER invent artificial splits like "Photos_1", "Photos_2".
    * Conversely, when many genuinely distinct topics exist, use up to %d specific folders (or clean 2-level "Parent/Subtopic" paths such as "교육/시험·평가", "교육/학급·세특", "생활/금융·세무", "생활/주거·부동산") instead of cramming 40-80 mixed documents into a few vague catch-all buckets.
-   * MUTUALLY EXCLUSIVE SIBLINGS: Under the same parent folder, NEVER create multiple overlapping sibling folders that repeat the same core topic keyword (e.g. NEVER create "생활/금융·계좌", "생활/금융·대출", and "생활/금융·주거" side by side — consolidate into clean orthogonal folders like "생활/금융·세무" and "생활/주거·부동산").`, maxFolders, maxFolders) + deepPeekRule
+   * MUTUALLY EXCLUSIVE SIBLINGS: Under the same parent folder, NEVER create multiple overlapping sibling folders that repeat the same core topic keyword (e.g. NEVER create "생활/금융·계좌", "생활/금융·대출", and "생활/금융·주거" side by side — consolidate into clean orthogonal folders like "생활/금융·세무" and "생활/주거·부동산").`, maxFolders, maxFolders) + deepPeekRule + styleMemRule
 
 	existingDirRule := ""
 	if !req.IgnoreExistingDirs && (len(existingProfiles) > 0 || len(existingDirs) > 0) {

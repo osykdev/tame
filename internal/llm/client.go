@@ -36,6 +36,7 @@ type PlanRequest struct {
 	SmartRename        bool              // Allow renaming only opaque/unreadable filenames (e.g. Safari.pdf, 1.pdf).
 	IgnoreExistingDirs bool              // When true, ignore existing folders and design completely fresh structures.
 	DeepHints          map[string]string // Optional PII-redacted local content/metadata snippets keyed by RelPath.
+	StyleMemory        []string          // Optional compact preference signals derived from recent applied history.
 	CurrentPlan        *planner.Plan     // Non-nil when refining an existing plan (TUI `r`).
 	OnProgress         func(PlanProgress)
 }

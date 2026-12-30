@@ -63,6 +63,7 @@ const (
 	modeReplanConfirm
 	modeSearch
 	modeApplyConfirm
+	modeHelp
 )
 
 // Options configures a TUI session.
@@ -168,14 +169,20 @@ type Model struct {
 	planProgressCh  chan llm.PlanProgress
 	applyProgressCh chan executor.Progress
 	planIsRefine    bool
-	planStartedAt  time.Time
-	planElapsed    int
+	planStartedAt   time.Time
+	planElapsed     int
+	planStage       string
+	planPercent     int
+	applyCompleted  int
+	applyTotal      int
 
 	// Launcher / onboarding state
 	cfg              *config.Config
 	launchedFromHome bool
 	homeCursor       int
 	homeNotice       string
+	lastRunSummary   string
+	undoableCount    int
 	updateInfo       *updater.CheckResult
 	wantUpdate       bool
 	logoFrame        int
@@ -195,9 +202,11 @@ type Model struct {
 	filteredMatches int
 	opByID          map[string]*planner.Operation
 	opByFrom        map[string]*planner.Operation
+	sizeByRel       map[string]int64
 	folderCounts    map[string]int
 	folderStaged    map[string]int
 	folderRenamed   map[string]int
+	folderBytes     map[string]int64
 	afterRows       []treeRow
 	afterCursor     int
 	afterOffset     int
@@ -251,14 +260,15 @@ func NewModel(opts Options) Model {
 		m.state = StateHome
 		m.launchedFromHome = true
 		m.logoTickID = 1
+		m.refreshHomeSummary()
 	}
 
 	return m
 }
 
-// Run launches the interactive Bubble Tea program on the alt screen.
+// Run launches the interactive Bubble Tea program on the alt screen with mouse support.
 func Run(opts Options) (Model, error) {
-	p := tea.NewProgram(NewModel(opts), tea.WithAltScreen())
+	p := tea.NewProgram(NewModel(opts), tea.WithAltScreen(), tea.WithMouseCellMotion())
 	finalModel, err := p.Run()
 	if err != nil {
 		return Model{}, err
@@ -347,6 +357,8 @@ func (m *Model) startPlanning(prompt string, isRefine bool, label string) tea.Cm
 	m.planIsRefine = isRefine
 	m.planStartedAt = time.Now()
 	m.planElapsed = 0
+	m.planStage = "taxonomy"
+	m.planPercent = 12
 	m.state = StatePlanning
 	m.planningLabel = label
 
@@ -369,6 +381,17 @@ func (m Model) activeDeepHints() map[string]string {
 	return m.deepHints
 }
 
+func (m Model) loadStyleMemory() []string {
+	if m.opts.Store == nil {
+		return nil
+	}
+	txs, err := m.opts.Store.List(10)
+	if err != nil || len(txs) == 0 {
+		return nil
+	}
+	return llm.BuildStyleMemory(txs, llm.DefaultMaxStyleMemory)
+}
+
 func (m *Model) refreshPreflightEstimate() {
 	if m.scan == nil || m.opts.Provider == nil {
 		return
@@ -383,6 +406,7 @@ func (m *Model) refreshPreflightEstimate() {
 		SmartRename:        m.opts.PlanOpts.SmartRename,
 		IgnoreExistingDirs: !m.reuseExisting,
 		DeepHints:          m.activeDeepHints(),
+		StyleMemory:        m.loadStyleMemory(),
 	})
 }
 
@@ -394,6 +418,7 @@ func (m Model) planCmdWithContext(ctx context.Context, reqID int, prompt string,
 		SmartRename:        m.opts.PlanOpts.SmartRename,
 		IgnoreExistingDirs: !m.reuseExisting,
 		DeepHints:          m.activeDeepHints(),
+		StyleMemory:        m.loadStyleMemory(),
 	}
 	if isRefine {
 		req.CurrentPlan = m.plan
@@ -432,6 +457,8 @@ func waitApplyProgressCmd(ch <-chan executor.Progress) tea.Cmd {
 func (m *Model) startApplying(stagedValid int) tea.Cmd {
 	ch := make(chan executor.Progress, 64)
 	m.applyProgressCh = ch
+	m.applyCompleted = 0
+	m.applyTotal = stagedValid
 	m.state = StateApplying
 	m.planningLabel = fmt.Sprintf("Applying 0/%d moves…", stagedValid)
 	return tea.Batch(
@@ -524,12 +551,41 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if msg.progress.Message != "" {
 				m.planningLabel = msg.progress.Message
 			}
+			if msg.progress.Stage != "" {
+				m.planStage = msg.progress.Stage
+			}
+			switch msg.progress.Stage {
+			case "taxonomy":
+				if m.planPercent < 20 {
+					m.planPercent = 20
+				}
+			case "classify":
+				if msg.progress.TotalUniqueFiles > 0 {
+					pct := 25 + (msg.progress.ClassifiedFiles*65)/msg.progress.TotalUniqueFiles
+					if pct > 90 {
+						pct = 90
+					}
+					if pct > m.planPercent {
+						m.planPercent = pct
+					}
+				} else if m.planPercent < 55 {
+					m.planPercent = 55
+				}
+			case "audit":
+				if m.planPercent < 93 {
+					m.planPercent = 93
+				}
+			}
 			return m, waitPlanProgressCmd(msg.reqID, m.planProgressCh)
 		}
 		return m, nil
 
 	case applyProgressMsg:
 		if m.state == StateApplying {
+			m.applyCompleted = msg.progress.Completed
+			if msg.progress.Total > 0 {
+				m.applyTotal = msg.progress.Total
+			}
 			m.planningLabel = fmt.Sprintf("Applying %d/%d moves…", msg.progress.Completed, msg.progress.Total)
 			return m, waitApplyProgressCmd(m.applyProgressCh)
 		}
@@ -669,10 +725,48 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.state = StateDone
 		return m, nil
 
+	case tea.MouseMsg:
+		return m.handleMouse(msg)
+
 	case tea.KeyMsg:
 		return m.handleKey(msg)
 	}
 
+	return m, nil
+}
+
+func (m Model) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
+	switch m.state {
+	case StateReview:
+		return m.handleReviewMouse(msg)
+	case StateHome:
+		if msg.Button == tea.MouseButtonWheelUp && m.homeCursor > 0 {
+			m.homeCursor--
+		} else if msg.Button == tea.MouseButtonWheelDown {
+			if items := m.homeMenuItems(); m.homeCursor < len(items)-1 {
+				m.homeCursor++
+			}
+		}
+		return m, nil
+	case StateFolderPicker:
+		if !m.picker.typingPath {
+			if msg.Button == tea.MouseButtonWheelUp {
+				return m.handleFolderPickerKey(tea.KeyMsg{Type: tea.KeyUp})
+			} else if msg.Button == tea.MouseButtonWheelDown {
+				return m.handleFolderPickerKey(tea.KeyMsg{Type: tea.KeyDown})
+			}
+		}
+		return m, nil
+	case StateHistory:
+		if !m.histView.filtering {
+			if msg.Button == tea.MouseButtonWheelUp {
+				return m.handleHistoryKey(tea.KeyMsg{Type: tea.KeyUp})
+			} else if msg.Button == tea.MouseButtonWheelDown {
+				return m.handleHistoryKey(tea.KeyMsg{Type: tea.KeyDown})
+			}
+		}
+		return m, nil
+	}
 	return m, nil
 }
 
@@ -845,18 +939,9 @@ func (m Model) View() string {
 	case StatePreflight:
 		return m.viewPreflight()
 	case StatePlanning:
-		elapsed := ""
-		if m.planElapsed > 0 {
-			elapsed = fmt.Sprintf(" (%ds)", m.planElapsed)
-		}
-		return fmt.Sprintf("\n  %s %s%s\n\n  %s\n",
-			m.spinner.View(),
-			m.planningLabel,
-			m.theme.dimText.Render(elapsed),
-			m.theme.helpBar.Render("[esc] cancel   [q] quit"),
-		)
+		return m.viewPlanningCard()
 	case StateApplying:
-		return fmt.Sprintf("\n  %s %s\n", m.spinner.View(), m.planningLabel)
+		return m.viewApplyingCard()
 	case StateReview:
 		return m.viewReview()
 	case StateDone:
@@ -895,9 +980,11 @@ func (m *Model) resetToHome() {
 	m.filteredMatches = 0
 	m.opByID = nil
 	m.opByFrom = nil
+	m.sizeByRel = nil
 	m.folderCounts = nil
 	m.folderStaged = nil
 	m.folderRenamed = nil
+	m.folderBytes = nil
 	m.afterRows = nil
 	m.afterCursor = 0
 	m.afterOffset = 0
@@ -908,6 +995,94 @@ func (m *Model) resetToHome() {
 	m.statusIsErr = false
 	m.mode = modeNormal
 	m.state = StateHome
+	m.refreshHomeSummary()
+}
+
+func renderProgressBar(percent int, width int, fillStyle, emptyStyle lipgloss.Style) string {
+	if percent < 0 {
+		percent = 0
+	}
+	if percent > 100 {
+		percent = 100
+	}
+	if width < 8 {
+		width = 8
+	}
+	filled := (percent * width) / 100
+	if percent > 0 && filled == 0 {
+		filled = 1
+	}
+	return fillStyle.Render(strings.Repeat("█", filled)) + emptyStyle.Render(strings.Repeat("░", width-filled))
+}
+
+func (m Model) viewPlanningCard() string {
+	var b strings.Builder
+	b.WriteString("\n")
+	rootLabel := ""
+	if m.scan != nil {
+		rootLabel = displayShortPath(m.scan.Root)
+	}
+	b.WriteString("  " + m.theme.title.Render("tame") + "  " + m.theme.meta.Render(rootLabel) + "\n\n")
+
+	boxW := min(74, max(50, m.width-4))
+	innerW := boxW - 2
+	barW := min(36, max(16, innerW-12))
+
+	elapsed := ""
+	if m.planElapsed > 0 {
+		elapsed = fmt.Sprintf(" (%ds)", m.planElapsed)
+	}
+
+	var lines []string
+	if m.scan != nil {
+		lines = append(lines, m.theme.statusOK.Render("✓")+" "+m.theme.dimText.Render(fmt.Sprintf("Scanned %s files", formatNumber(len(m.scan.Entries)))))
+	}
+	if m.deepPeek && len(m.deepHints) > 0 {
+		lines = append(lines, m.theme.statusOK.Render("✓")+" "+m.theme.dimText.Render(fmt.Sprintf("Peeked %d files locally · PII masked", len(m.deepHints))))
+	}
+	activeLine := fmt.Sprintf("%s %s%s", m.spinner.View(), truncateStr(m.planningLabel, max(16, innerW-12)), m.theme.dimText.Render(elapsed))
+	lines = append(lines, activeLine, "")
+
+	pct := m.planPercent
+	if pct < 10 {
+		pct = 10
+	}
+	bar := renderProgressBar(pct, barW, m.theme.paneTitle, m.theme.dimText)
+	lines = append(lines, fmt.Sprintf("%s  %s", bar, m.theme.meta.Render(fmt.Sprintf("%3d%%", pct))))
+
+	box := m.theme.activeBorder.Width(boxW).Render(strings.Join(lines, "\n"))
+	b.WriteString(lipgloss.NewStyle().MarginLeft(2).Render(box) + "\n\n")
+	b.WriteString("  " + m.theme.helpBar.Render("[esc] cancel    [q] quit") + "\n")
+	return b.String()
+}
+
+func (m Model) viewApplyingCard() string {
+	var b strings.Builder
+	b.WriteString("\n")
+	rootLabel := ""
+	if m.scan != nil {
+		rootLabel = displayShortPath(m.scan.Root)
+	}
+	b.WriteString("  " + m.theme.title.Render("tame") + "  " + m.theme.meta.Render(rootLabel) + "\n\n")
+
+	boxW := min(74, max(50, m.width-4))
+	innerW := boxW - 2
+	barW := min(36, max(16, innerW-12))
+
+	pct := 0
+	if m.applyTotal > 0 {
+		pct = (m.applyCompleted * 100) / m.applyTotal
+	}
+	bar := renderProgressBar(pct, barW, m.theme.statusOK, m.theme.dimText)
+	lines := []string{
+		fmt.Sprintf("%s %s", m.spinner.View(), truncateStr(m.planningLabel, max(16, innerW-4))),
+		"",
+		fmt.Sprintf("%s  %s", bar, m.theme.meta.Render(fmt.Sprintf("%3d%%", pct))),
+	}
+
+	box := m.theme.activeBorder.Width(boxW).Render(strings.Join(lines, "\n"))
+	b.WriteString(lipgloss.NewStyle().MarginLeft(2).Render(box) + "\n")
+	return b.String()
 }
 
 func (m Model) viewPreflight() string {
