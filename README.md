@@ -23,8 +23,9 @@ Rule-based organizers work great for *"put every `.png` into `Images/`"*, but br
 - **Single static binary (`CGO_ENABLED=0`)**: Instant startup, zero runtime dependencies, macOS & Linux ready.
 - **Metadata-only & cost-transparent**: Shows file count, active model, and estimated tokens before any API call.
 - **BYOK + Local-first**: One OpenAI-compatible HTTP client works with **OpenAI** (`gpt-6-luna`, `gpt-6.2-sol`), **Google Gemini** (`gemini-3.8-flash`), **Ollama** (`qwen3.5:9b`, `gemma4:12b`), and **OpenRouter** — with live `/models` discovery, automatic fixed-temperature compatibility, and `json_schema` → `json_object` fallback for local models.
-- **3 Distinct Organization Strategies**: Proposes 3 non-overlapping folder structures per run (e.g., *By Topic*, *Numbered*, *By Timeline*) adapted to your files — flip through them instantly with `←`/`→` while keeping `Before` synchronized.
-- **One Unified Engine from 5 to 5,000+ Files**: Every folder runs the same integer-ID planning engine — conservative local pattern clustering (collapsing repetitive screenshots, photos, and duplicate suffixes), unambiguous extension fast-track, deterministic timeline resolution, inline 1-call classification when `<= 40` unique files remain, and few-shot grounded parallel batch classification (6 concurrent workers) for larger dumps — backed by O(1) TUI rendering and an append-only WAL journal that applies thousands of moves in under a second.
+- **3 Adaptive Organization Strategies**: Proposes 3 genuinely distinct, data-driven folder structures per run (drawing from *Nested Tree*, *By Topic*, *Numbered*, *Year & Topic*, *By Purpose*, *By Context*, *By Format*) — flip through them instantly with `←`/`→` while keeping `Before` synchronized.
+- **Opt-In Smart Deep Peek & Cryptic Rename (`--deep` / `[d]`, `--smart-rename` / `[n]`)**: Metadata-only by default, with one-keystroke local peeking into unreadable files (`Safari.pdf`, `1.pdf`, `20231016.hwp`, `1-8.xlsx`, `archive.zip`) using pure-Go PDF (`ToUnicode` CMap), HWP (`PrvText`), DOCX/XLSX/PPTX/HWPX, ZIP manifest, and EXIF extraction — **automatically redacting PII** (Korean RRN, phone numbers, emails, card/bank numbers, API keys) locally before sending snippets, and optionally renaming *only* cryptic filenames while keeping clear human names untouched.
+- **One Unified Engine from 5 to 5,000+ Files**: Every folder runs the same integer-ID planning engine — conservative local pattern clustering, unambiguous extension fast-track, deterministic timeline resolution, inline 1-call classification (`<= 40` unique files), few-shot grounded parallel batch classification (6 concurrent workers), **Self-Audit Micro-Split** (automatically breaking up overcrowded catch-all folders), O(1) TUI rendering, and an append-only WAL journal that applies thousands of moves in under a second.
 - **Split-pane Before | After TUI**: Side-by-side preview (with responsive tabbed fallback under 100 columns), `Space` per-file/per-folder staging toggles, **`e` inline destination editing** with live validation, and **`r` natural-language re-planning** that preserves your manual edits.
 - **Transactional JSON journal & `tame undo`**: Every move is flushed incrementally to `~/.local/state/tame/history/<tx-id>.json`. `tame undo` runs all-or-nothing pre-checks, restores files in reverse order, and removes newly created empty folders without ever overwriting existing files.
 - **Filesystem & macOS hardening**: Blocks path traversal (`..`), detects Unicode NFD/NFC and case-insensitive APFS collisions, never follows symlinks, and completely protects `.git`, `.DS_Store`, hidden files (by default), and macOS bundles (`.app`, `.pkg`, `.xcodeproj`, etc.).
@@ -150,8 +151,10 @@ tame ~/Downloads --yes              # applies option 1 by default
 tame ~/Downloads --yes --option 2   # applies option 2
 
 # Opt-in flags (off by default for maximum safety)
+tame ~/Downloads --deep             # locally peek inside cryptic files (PDF/HWP/Office/ZIP/EXIF) with PII redaction
+tame ~/Downloads --smart-rename     # rename only cryptic filenames (Safari.pdf, 1.pdf) while keeping clear names intact
 tame ~/Downloads --recursive        # include subdirectories
-tame ~/Downloads --rename           # allow filename renaming in addition to folder moves
+tame ~/Downloads --rename           # allow renaming all filenames in addition to folder moves
 tame ~/Downloads --include-hidden   # include dotfiles (.git & .DS_Store remain always protected)
 tame ~/Downloads --max-files 10000  # override default 5,000-file safety cap
 ```
@@ -176,7 +179,8 @@ tame/
 │   ├── cli/           # Cobra commands & headless runners
 │   ├── config/        # XDG YAML config + env precedence
 │   ├── scanner/       # Metadata extractor & protection filters
-│   ├── llm/           # Stdlib net/http OpenAI-compatible client & token estimator
+│   ├── peek/          # Pure-Go Deep Peek (PDF/HWP/Office/ZIP/EXIF) & local PII redactor
+│   ├── llm/           # Unified integer-ID planner, clustering, parallel batches & self-audit
 │   ├── planner/       # Deterministic validator, live editor & refinement merger
 │   ├── executor/      # Atomic mover, pre-flight checks & all-or-nothing undo
 │   ├── history/       # Atomic XDG JSON journal store

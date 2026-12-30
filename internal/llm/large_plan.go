@@ -17,6 +17,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/osykdev/tame/internal/peek"
 	"github.com/osykdev/tame/internal/planner"
 	"github.com/osykdev/tame/internal/scanner"
 	"golang.org/x/text/unicode/norm"
@@ -146,7 +147,11 @@ func estimateUnifiedPlanTokens(req PlanRequest) int {
 		return stage1In + stage1Out
 	}
 	batches := (uniqueCount + batchSize - 1) / batchSize
-	stage2Tokens := batches*280 + uniqueCount*(20+perFileOut)
+	hintExtra := 0
+	for _, h := range req.DeepHints {
+		hintExtra += len(h) / 4
+	}
+	stage2Tokens := batches*280 + uniqueCount*(20+perFileOut) + hintExtra
 	return stage1In + stage1Out + stage2Tokens
 }
 
@@ -169,8 +174,9 @@ type stage1ExtAssignment struct {
 }
 
 type stage1FileAssignment struct {
-	ID        int `json:"id"`
-	FolderIdx int `json:"folder_idx"`
+	ID        int    `json:"id"`
+	FolderIdx int    `json:"folder_idx"`
+	Name      string `json:"name,omitempty"`
 }
 
 type stage1Option struct {
@@ -232,17 +238,18 @@ func (c *OpenAICompatClient) planUnified(ctx context.Context, req PlanRequest) (
 
 	// Stage 1: Design taxonomy + assign clusters + (inline unique files OR fast-track extensions).
 	var (
-		tax            *stage1Response
-		usedModel      string
-		clusterAssigns []map[string]int
-		extAssigns     []map[string]int
-		inlineAssigns  []map[int]int
-		uniqueIndices  []int
+		tax               *stage1Response
+		usedModel         string
+		clusterAssigns    []map[string]int
+		extAssigns        []map[string]int
+		inlineAssigns     []map[int]stage1FileAssignment
+		uniqueIndices     []int
+		clusteredEntrySet = make(map[int]bool)
 	)
 
 	for attempt := 0; attempt < 2; attempt++ {
 		msgs := buildUnifiedStage1Messages(req, sum, fastExts, inlineIndices, singleOption, curMap)
-		rawTax, modelName, err := c.callStage1(ctx, msgs, singleOption, inlineMode)
+		rawTax, modelName, err := c.callStage1(ctx, msgs, singleOption, inlineMode, req.SmartRename)
 		if err != nil {
 			return nil, fmt.Errorf("stage 1 taxonomy design failed: %w", err)
 		}
@@ -371,6 +378,7 @@ func (c *OpenAICompatClient) planUnified(ctx context.Context, req PlanRequest) (
 				entry := req.Scan.Entries[entryIdx]
 				optOps[o][entryIdx] = buildOpFromFolderIdx(entry, tax.Options[o], fIdx, "", "Pattern "+cl.Pattern)
 				optAssigned[o][entryIdx] = true
+				clusteredEntrySet[entryIdx] = true
 			}
 		}
 	}
@@ -390,8 +398,12 @@ func (c *OpenAICompatClient) planUnified(ctx context.Context, req PlanRequest) (
 			}
 			entry := req.Scan.Entries[entryIdx]
 			for _, o := range llmOptIndices {
-				fIdx := inlineAssigns[o][localID]
-				optOps[o][entryIdx] = buildOpFromFolderIdx(entry, tax.Options[o], fIdx, "", "")
+				fa := inlineAssigns[o][localID]
+				customName := ""
+				if isSmartRenameAllowedForFile(req, entry) {
+					customName = sanitizeRenamedBase(fa.Name, entry.RelPath)
+				}
+				optOps[o][entryIdx] = buildOpFromFolderIdx(entry, tax.Options[o], fa.FolderIdx, customName, "")
 				optAssigned[o][entryIdx] = true
 			}
 		}
@@ -430,6 +442,7 @@ func (c *OpenAICompatClient) planUnified(ctx context.Context, req PlanRequest) (
 					fIdx := extAssigns[o][ext]
 					optOps[o][entryIdx] = buildOpFromFolderIdx(entry, tax.Options[o], fIdx, "", "File type "+ext)
 					optAssigned[o][entryIdx] = true
+					clusteredEntrySet[entryIdx] = true
 				}
 				continue
 			}
@@ -562,12 +575,53 @@ func (c *OpenAICompatClient) planUnified(ctx context.Context, req PlanRequest) (
 					}
 					customName := ""
 					if req.AllowRename {
-						customName = strings.TrimSpace(assign.Name)
+						customName = sanitizeRenamedBase(assign.Name, entry.RelPath)
+					} else if isSmartRenameAllowedForFile(req, entry) {
+						customName = sanitizeRenamedBase(assign.Name, entry.RelPath)
 					}
 					optOps[o][entryIdx] = buildOpFromFolderIdx(entry, tax.Options[o], assign.F[pos], customName, "")
 					optAssigned[o][entryIdx] = true
 				}
 			}
+		}
+	}
+
+	// 6. Self-Audit Micro-Split: break up overcrowded catch-all folders & rescue outliers (fail-safe).
+	if err := c.runSelfAuditPass(ctx, req, tax, yearOptMaps, clusteredEntrySet, optOps, emitProgress); err != nil {
+		return nil, err
+	}
+
+	// Propagate smart-renamed cryptic basenames from the primary semantic strategy into
+	// deterministic pure-year Timeline options so SmartRename stays consistent across all tabs.
+	if req.SmartRename && len(llmOptIndices) > 0 {
+		srcOpt := llmOptIndices[0]
+		for o := 0; o < numOpts; o++ {
+			if yearOptMaps[o] == nil {
+				continue
+			}
+			for entryIdx, entry := range req.Scan.Entries {
+				if !peek.IsOpaqueFilename(entry.RelPath) {
+					continue
+				}
+				srcBase := path.Base(optOps[srcOpt][entryIdx].To)
+				origBase := path.Base(entry.RelPath)
+				if srcBase != "" && srcBase != "." && srcBase != origBase {
+					dir := planner.DestDir(optOps[o][entryIdx].To)
+					if dir == "." {
+						optOps[o][entryIdx].To = srcBase
+					} else {
+						optOps[o][entryIdx].To = path.Join(dir, srcBase)
+					}
+				}
+			}
+		}
+	}
+
+	// Disambiguate any duplicate smart-renamed destinations within the same option
+	// so SmartRename never introduces self-inflicted filename collisions.
+	if req.SmartRename || req.AllowRename {
+		for o := 0; o < numOpts; o++ {
+			disambiguateDuplicateDests(optOps[o])
 		}
 	}
 
@@ -638,6 +692,65 @@ func resolveYearFolderIdx(yearMap map[int]int, year int) int {
 		return idx
 	}
 	return -1
+}
+
+func isSmartRenameAllowedForFile(req PlanRequest, entry scanner.FileEntry) bool {
+	if !req.SmartRename || !peek.IsOpaqueFilename(entry.RelPath) {
+		return false
+	}
+	return peek.HasSemanticHint(req.DeepHints[entry.RelPath])
+}
+
+func disambiguateDuplicateDests(ops []planner.RawOperation) {
+	seen := make(map[string]int, len(ops))
+	for i := range ops {
+		key := strings.ToLower(norm.NFC.String(ops[i].To))
+		if seen[key] == 0 {
+			seen[key] = 1
+			continue
+		}
+		// Only auto-disambiguate if the file was actually renamed (basename changed).
+		origBase := path.Base(ops[i].From)
+		curBase := path.Base(ops[i].To)
+		if strings.EqualFold(norm.NFC.String(origBase), norm.NFC.String(curBase)) {
+			seen[key]++
+			continue
+		}
+		dir := path.Dir(ops[i].To)
+		ext := path.Ext(curBase)
+		stem := strings.TrimSuffix(curBase, ext)
+		for n := seen[key] + 1; ; n++ {
+			candBase := fmt.Sprintf("%s_%d%s", stem, n, ext)
+			candTo := candBase
+			if dir != "." && dir != "" {
+				candTo = path.Join(dir, candBase)
+			}
+			candKey := strings.ToLower(norm.NFC.String(candTo))
+			if seen[candKey] == 0 {
+				ops[i].To = candTo
+				seen[candKey] = 1
+				seen[key] = n
+				break
+			}
+		}
+	}
+}
+
+func sanitizeRenamedBase(candidate string, origRelPath string) string {
+	s := strings.TrimSpace(candidate)
+	if s == "" || s == "." || s == ".." || strings.ContainsAny(s, `/\`) {
+		return ""
+	}
+	replacer := strings.NewReplacer(":", "_", "*", "_", "?", "", "\"", "", "<", "", ">", "", "|", "_")
+	s = strings.TrimSpace(replacer.Replace(s))
+	if s == "" || s == "." || s == ".." || scanner.IsProtectedName(s) || scanner.IsMacOSBundle(s) {
+		return ""
+	}
+	origExt := path.Ext(origRelPath)
+	if origExt != "" && !strings.EqualFold(path.Ext(s), origExt) {
+		s = strings.TrimSuffix(s, path.Ext(s)) + origExt
+	}
+	return s
 }
 
 func buildOpFromFolderIdx(entry scanner.FileEntry, opt stage1Option, folderIdx int, customBaseName string, reasonPrefix string) planner.RawOperation {
@@ -740,6 +853,7 @@ func buildUnifiedStage1Messages(
 		Ext       string `json:"ext"`
 		Size      string `json:"size"`
 		Year      int    `json:"year"`
+		Hint      string `json:"h,omitempty"`
 		CurFolder string `json:"cur_folder,omitempty"`
 	}
 	type inlineFilePayload struct {
@@ -748,6 +862,8 @@ func buildUnifiedStage1Messages(
 		Ext       string `json:"ext"`
 		Size      string `json:"size"`
 		Year      int    `json:"year"`
+		Hint      string `json:"h,omitempty"`
+		Rename    bool   `json:"rn,omitempty"`
 		CurFolder string `json:"cur_folder,omitempty"`
 	}
 	type stage1Payload struct {
@@ -805,6 +921,8 @@ func buildUnifiedStage1Messages(
 				Ext:       e.Ext,
 				Size:      compactSizeHint(e.SizeBytes),
 				Year:      ExtractFileYear(nfc, e.ModTime),
+				Hint:      req.DeepHints[e.RelPath],
+				Rename:    isSmartRenameAllowedForFile(req, e),
 				CurFolder: curMap[e.RelPath],
 			})
 		}
@@ -820,6 +938,7 @@ func buildUnifiedStage1Messages(
 				Ext:       e.Ext,
 				Size:      compactSizeHint(e.SizeBytes),
 				Year:      ExtractFileYear(nfc, e.ModTime),
+				Hint:      req.DeepHints[e.RelPath],
 				CurFolder: curMap[e.RelPath],
 			})
 		}
@@ -844,11 +963,20 @@ func buildUnifiedStage1Messages(
 	if inlineMode {
 		inlineRule = fmt.Sprintf(`
 - INLINE FILE ASSIGNMENTS: Because "inline_files" contains all %d unique files (id 0..%d), assign EVERY SINGLE id from 0 to %d in "file_assignments" ([{"id":0,"folder_idx":0}, ...]) for EVERY option! Never skip an ID.`, len(inlineIndices), len(inlineIndices)-1, len(inlineIndices)-1)
+		if req.SmartRename {
+			inlineRule += `
+- SMART CRYPTIC RENAME: For any file with "rn": true AND a clear content hint "h" (or obvious meaning), suggest a clean, descriptive filename in "name" (in "folder_language", preserving the exact original file extension, e.g. "2025-11_국세청_안내문.pdf"). For files without "rn": true (or with no readable content hint), leave "name": "".`
+		}
+	}
+	deepPeekRule := ""
+	if len(req.DeepHints) > 0 {
+		deepPeekRule = `
+- DEEP CONTENT HINTS ("h"): When field "h" is present on a file, TRUST "h" over generic or numeric filenames (e.g. "Safari.pdf", "1.pdf", "120241218.pdf", "archive.zip") to classify the file accurately by its true subject! Also use "image (non-camera/graphic)" vs "camera photo" to separate quotes/banners/screenshots from real photos.`
 	}
 
 	granularityRule := fmt.Sprintf(`- NATURAL GRANULARITY (NO ARTIFICIAL FLOOR, UP TO %d FOLDERS):
    * Do NOT force a minimum folder count — if 400 files are genuinely homogeneous (e.g. camera photos), keep them in 1 folder and NEVER invent artificial splits like "Photos_1", "Photos_2".
-   * Conversely, when many genuinely distinct topics exist, use up to %d specific folders (or clean 2-level "Parent/Subtopic" paths such as "교육/시험·평가", "교육/학급·세특", "주거·금융/임대차", "주거·금융/세금·청구서") instead of cramming 40-80 mixed documents into a few vague catch-all buckets.`, maxFolders, maxFolders)
+   * Conversely, when many genuinely distinct topics exist, use up to %d specific folders (or clean 2-level "Parent/Subtopic" paths such as "교육/시험·평가", "교육/학급·세특", "주거·금융/임대차", "주거·금융/세금·청구서") instead of cramming 40-80 mixed documents into a few vague catch-all buckets.`, maxFolders, maxFolders) + deepPeekRule
 
 	var sys string
 	if req.CurrentPlan != nil {
@@ -909,7 +1037,7 @@ Strict rules:
 	}
 }
 
-func stage1JSONSchema(inlineMode bool) map[string]any {
+func stage1JSONSchema(inlineMode bool, allowInlineName bool) map[string]any {
 	optProps := map[string]any{
 		"title":   map[string]any{"type": "string"},
 		"summary": map[string]any{"type": "string"},
@@ -956,16 +1084,22 @@ func stage1JSONSchema(inlineMode bool) map[string]any {
 	}
 	required := []string{"title", "summary", "folders", "cluster_assignments", "ext_assignments"}
 	if inlineMode {
+		faProps := map[string]any{
+			"id":         map[string]any{"type": "integer"},
+			"folder_idx": map[string]any{"type": "integer"},
+		}
+		faReq := []string{"id", "folder_idx"}
+		if allowInlineName {
+			faProps["name"] = map[string]any{"type": "string"}
+			faReq = append(faReq, "name")
+		}
 		optProps["file_assignments"] = map[string]any{
 			"type": "array",
 			"items": map[string]any{
 				"type":                 "object",
 				"additionalProperties": false,
-				"required":             []string{"id", "folder_idx"},
-				"properties": map[string]any{
-					"id":         map[string]any{"type": "integer"},
-					"folder_idx": map[string]any{"type": "integer"},
-				},
+				"required":             faReq,
+				"properties":           faProps,
 			},
 		}
 		required = append(required, "file_assignments")
@@ -996,9 +1130,9 @@ func stage1JSONSchema(inlineMode bool) map[string]any {
 	}
 }
 
-func (c *OpenAICompatClient) callStage1(ctx context.Context, msgs []chatMessage, singleOption bool, inlineMode bool) (*stage1Response, string, error) {
+func (c *OpenAICompatClient) callStage1(ctx context.Context, msgs []chatMessage, singleOption bool, inlineMode bool, allowInlineName bool) (*stage1Response, string, error) {
 	var parsed stage1Response
-	model, err := c.callJSONWithFallback(ctx, msgs, stage1JSONSchema(inlineMode), func(content string) error {
+	model, err := c.callJSONWithFallback(ctx, msgs, stage1JSONSchema(inlineMode, allowInlineName), func(content string) error {
 		var tmp stage1Response
 		if err := decodeJSONFlexible(content, &tmp); err != nil {
 			return err
@@ -1140,16 +1274,16 @@ func resolveStage1ClusterAssignments(tax *stage1Response, clusters []PatternClus
 	return assigns, omitted
 }
 
-func resolveStage1InlineAssignments(tax *stage1Response, fileCount int) ([]map[int]int, []int) {
+func resolveStage1InlineAssignments(tax *stage1Response, fileCount int) ([]map[int]stage1FileAssignment, []int) {
 	numOpts := len(tax.Options)
-	assigns := make([]map[int]int, numOpts)
+	assigns := make([]map[int]stage1FileAssignment, numOpts)
 	pureYear := make([]bool, numOpts)
 	for o := 0; o < numOpts; o++ {
 		_, pureYear[o] = detectPureYearOption(tax.Options[o])
-		assigns[o] = make(map[int]int, fileCount)
+		assigns[o] = make(map[int]stage1FileAssignment, fileCount)
 		for _, fa := range tax.Options[o].FileAssignments {
 			if fa.ID >= 0 && fa.ID < fileCount && fa.FolderIdx >= -1 && fa.FolderIdx < len(tax.Options[o].Folders) {
-				assigns[o][fa.ID] = fa.FolderIdx
+				assigns[o][fa.ID] = fa
 			}
 		}
 	}
@@ -1208,7 +1342,7 @@ func (c *OpenAICompatClient) runStage2BatchWithRetry(
 	curMap map[string]string,
 ) ([]stage2Assignment, error) {
 	msgs := buildStage2BatchMessages(req, tax, llmOptIndices, chunk, curMap)
-	schema := stage2JSONSchema(req.AllowRename)
+	schema := stage2JSONSchema(req.AllowRename || req.SmartRename)
 
 	var lastItems []stage2Assignment
 	for coverageAttempt := 0; coverageAttempt < 2; coverageAttempt++ {
@@ -1258,12 +1392,15 @@ func buildStage2BatchMessages(req PlanRequest, tax *stage1Response, llmOptIndice
 		P   string `json:"p"`
 		S   string `json:"s"`
 		Y   int    `json:"y"`
+		H   string `json:"h,omitempty"`
+		RN  bool   `json:"rn,omitempty"`
 		Cur string `json:"cur,omitempty"`
 	}
 	type batchPayload struct {
 		Options     []optSpec  `json:"options"`
 		Files       []fileSpec `json:"files"`
 		AllowRename bool       `json:"allow_rename,omitempty"`
+		SmartRename bool       `json:"smart_rename,omitempty"`
 		Instruction string     `json:"instruction,omitempty"`
 	}
 
@@ -1299,6 +1436,8 @@ func buildStage2BatchMessages(req PlanRequest, tax *stage1Response, llmOptIndice
 			P:   nfc,
 			S:   compactSizeHint(e.SizeBytes),
 			Y:   ExtractFileYear(nfc, e.ModTime),
+			H:   req.DeepHints[e.RelPath],
+			RN:  isSmartRenameAllowedForFile(req, e),
 			Cur: curMap[e.RelPath],
 		})
 	}
@@ -1307,6 +1446,7 @@ func buildStage2BatchMessages(req PlanRequest, tax *stage1Response, llmOptIndice
 		Options:     opts,
 		Files:       files,
 		AllowRename: req.AllowRename,
+		SmartRename: req.SmartRename,
 		Instruction: req.Prompt,
 	}
 
@@ -1314,21 +1454,26 @@ func buildStage2BatchMessages(req PlanRequest, tax *stage1Response, llmOptIndice
 	if req.AllowRename {
 		sys = `You are tame (Stage 2: Batch Classifier with Rename).
 Classify EVERY file in "files" into the fixed folder list of option 0 using its integer "id" and 0-based folder index (or -1 to keep at root).
-Use each folder's description and concrete "e.g." examples plus file size "s" and year "y" for consistent classification.
+Use each folder's description and concrete "e.g." examples plus file size "s", year "y", and content hint "h" (when present) for consistent classification.
 You may also provide a cleaner filename (preserving the original extension) in "name", or keep original if already clear.
 If "cur" is provided, preserve the file's current folder unless "instruction" implies moving it.
 Return ONLY JSON: {"assignments":[{"id":0,"f":[1],"name":"clean_name.pdf"}]}`
 	} else {
+		smartRenameNote := ""
+		if req.SmartRename {
+			smartRenameNote = `
+6. SMART CRYPTIC RENAME: For files with "rn": true AND a meaningful content hint "h", provide a concise descriptive filename in "name" (preserving exact original extension). For all other files, set "name": "".`
+		}
 		sys = fmt.Sprintf(`You are tame (Stage 2: Fast Integer-ID Batch Classifier).
 Classify EVERY SINGLE file in "files" across ALL %d locked strategies in "options".
 
 Strict rules:
 1. Return an assignment entry for EVERY integer "id" from 0 to %d (never skip or duplicate IDs).
-2. For each file, "f" MUST be an array of EXACTLY %d integers — one 0-based folder index per option in "options" order (or -1 to keep at root).
-3. Use each folder's description and concrete "e.g." examples (plus filename "p", size "s", year "y") to maintain strict cross-batch consistency.
+2. For each file, "f" MUST be an array of EXACTLY %d integers — one 0-based folder index per option in "options" order. Always pick the closest matching folder index; NEVER use -1 unless no folder remotely fits.
+3. Use each folder's description and concrete "e.g." examples (plus filename "p", size "s", year "y", and content hint "h" when present — TRUST "h" over cryptic names like "Safari.pdf" or "1.pdf").
 4. Keep related files sharing the same project or topic in the same folder.
-5. If "cur" is present (refinement mode), keep the file in its current folder unless "instruction" requests changing it.
-6. Return ONLY compact JSON: {"assignments":[{"id":0,"f":[0,1]}]}`, len(llmOptIndices), len(chunk)-1, len(llmOptIndices))
+5. If "cur" is present (refinement mode), keep the file in its current folder unless "instruction" requests changing it.%s
+Return ONLY compact JSON.`, len(llmOptIndices), len(chunk)-1, len(llmOptIndices), smartRenameNote)
 	}
 
 	userBytes, _ := json.Marshal(payload)

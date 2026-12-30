@@ -16,6 +16,7 @@ import (
 	"github.com/osykdev/tame/internal/executor"
 	"github.com/osykdev/tame/internal/history"
 	"github.com/osykdev/tame/internal/llm"
+	"github.com/osykdev/tame/internal/peek"
 	"github.com/osykdev/tame/internal/planner"
 	"github.com/osykdev/tame/internal/scanner"
 	"github.com/osykdev/tame/internal/tui"
@@ -92,6 +93,8 @@ func NewRootCmd(deps Deps) *cobra.Command {
 		prompt        string
 		recursive     bool
 		allowRename   bool
+		smartRename   bool
+		deepPeek      bool
 		includeHidden bool
 		dryRun        bool
 		yes           bool
@@ -149,13 +152,14 @@ Before/After changes interactively, applies moves atomically, and guarantees und
 			}
 			planOpts := planner.DefaultOptions()
 			planOpts.AllowRename = allowRename
+			planOpts.SmartRename = smartRename
 
 			if dryRun || yes {
 				if err := cfg.ValidateForPlan(); err != nil {
 					return err
 				}
 				provider := deps.NewProvider(cfg)
-				return runHeadless(cmd.Context(), deps, target, prompt, scanOpts, planOpts, cfg, provider, store, dryRun, jsonOut, optionIdx)
+				return runHeadless(cmd.Context(), deps, target, prompt, scanOpts, planOpts, deepPeek, cfg, provider, store, dryRun, jsonOut, optionIdx)
 			}
 
 			needsSetup := config.NeedsSetup(cfgPath, cfg)
@@ -192,6 +196,7 @@ Before/After changes interactively, applies moves atomically, and guarantees und
 				TargetPath:    target,
 				ScanOpts:      scanOpts,
 				PlanOpts:      planOpts,
+				DeepPeek:      deepPeek,
 				Prompt:        prompt,
 				Provider:      provider,
 				EndpointLabel: cfg.DisplayEndpoint(),
@@ -213,7 +218,9 @@ Before/After changes interactively, applies moves atomically, and guarantees und
 
 	rootCmd.Flags().StringVarP(&prompt, "prompt", "p", "", "Natural-language organizing instruction")
 	rootCmd.Flags().BoolVar(&recursive, "recursive", false, "Scan subdirectories recursively (default: top-level files only)")
-	rootCmd.Flags().BoolVar(&allowRename, "rename", false, "Allow renaming filenames in addition to moving folders")
+	rootCmd.Flags().BoolVar(&allowRename, "rename", false, "Allow renaming all filenames in addition to moving folders")
+	rootCmd.Flags().BoolVar(&smartRename, "smart-rename", false, "Rename only cryptic/unreadable filenames (e.g. Safari.pdf, 1.pdf) while keeping clear names intact")
+	rootCmd.Flags().BoolVar(&deepPeek, "deep", false, "Locally peek inside cryptic files (PDF/HWP/Office/ZIP/EXIF) with automatic PII redaction")
 	rootCmd.Flags().BoolVar(&includeHidden, "include-hidden", false, "Include dotfiles (except .git and .DS_Store)")
 	rootCmd.Flags().BoolVar(&dryRun, "dry-run", false, "Print the proposed plan without moving any files")
 	rootCmd.Flags().BoolVar(&yes, "yes", false, "Skip interactive confirmation and apply plan directly")
@@ -241,6 +248,7 @@ func runHeadless(
 	prompt string,
 	scanOpts scanner.Options,
 	planOpts planner.Options,
+	deepPeek bool,
 	cfg *config.Config,
 	provider llm.Provider,
 	store *history.Store,
@@ -267,14 +275,25 @@ func runHeadless(
 		return nil
 	}
 
+	var deepHints map[string]string
+	if deepPeek || (planOpts.SmartRename && peek.CountOpaqueFiles(scan) > 0) {
+		deepHints = peek.ExtractBatch(scan)
+	}
+
 	req := llm.PlanRequest{
 		Scan:        scan,
 		Prompt:      prompt,
 		AllowRename: planOpts.AllowRename,
+		SmartRename: planOpts.SmartRename,
+		DeepHints:   deepHints,
 	}
 	estTokens := provider.EstimateTokens(req)
 	if !jsonOut {
-		fmt.Fprintf(deps.Stderr, "tame: %d files · %s · ~%d tokens (metadata only)\n", len(scan.Entries), cfg.DisplayEndpoint(), estTokens)
+		modeNote := "metadata only"
+		if len(deepHints) > 0 {
+			modeNote = fmt.Sprintf("deep peek: %d files · PII masked", len(deepHints))
+		}
+		fmt.Fprintf(deps.Stderr, "tame: %d files · %s · ~%d tokens (%s)\n", len(scan.Entries), cfg.DisplayEndpoint(), estTokens, modeNote)
 		if len(scan.Entries) > llm.InlineClassifyThreshold {
 			req.OnProgress = func(p llm.PlanProgress) {
 				if p.Message != "" {

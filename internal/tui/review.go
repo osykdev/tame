@@ -827,7 +827,7 @@ func (m Model) renderAfterPane(innerW int, vis int) string {
 			}
 
 			displayName := displayNFC(path.Base(op.To))
-			if m.opts.PlanOpts.AllowRename && displayNFC(path.Base(op.From)) != displayName {
+			if (m.opts.PlanOpts.AllowRename || m.opts.PlanOpts.SmartRename) && displayNFC(path.Base(op.From)) != displayName {
 				displayName = fmt.Sprintf("%s → %s", displayNFC(path.Base(op.From)), displayName)
 			}
 

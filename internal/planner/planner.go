@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/osykdev/tame/internal/peek"
 	"github.com/osykdev/tame/internal/scanner"
 	"golang.org/x/text/unicode/norm"
 )
@@ -27,6 +28,7 @@ const (
 // Options controls validation behavior.
 type Options struct {
 	AllowRename     bool
+	SmartRename     bool // Rename only opaque/cryptic filenames (e.g. Safari.pdf, 1202412.pdf) while keeping clear names verbatim.
 	CaseInsensitive bool
 }
 
@@ -279,7 +281,8 @@ func BuildPlan(scan *scanner.ScanResult, summary string, prompt string, raw []Ra
 
 		toStr := strings.TrimSpace(r.To)
 		cleanedTo, err := cleanRelativePath(toStr)
-		if err == nil && !opts.AllowRename {
+		allowFileRename := opts.AllowRename || (opts.SmartRename && peek.IsOpaqueFilename(entry.RelPath))
+		if err == nil && !allowFileRename {
 			origBase := path.Base(entry.RelPath)
 			if path.Base(cleanedTo) != origBase {
 				dir := path.Dir(cleanedTo)
@@ -287,6 +290,19 @@ func BuildPlan(scan *scanner.ScanResult, summary string, prompt string, raw []Ra
 					cleanedTo = origBase
 				} else {
 					cleanedTo = path.Join(dir, origBase)
+				}
+			}
+		} else if err == nil && opts.SmartRename && !opts.AllowRename {
+			// Enforce extension preservation for smart-renamed cryptic files.
+			origExt := path.Ext(entry.RelPath)
+			newBase := path.Base(cleanedTo)
+			if origExt != "" && !strings.EqualFold(path.Ext(newBase), origExt) {
+				newBase = strings.TrimSuffix(newBase, path.Ext(newBase)) + origExt
+				dir := path.Dir(cleanedTo)
+				if dir == "." {
+					cleanedTo = newBase
+				} else {
+					cleanedTo = path.Join(dir, newBase)
 				}
 			}
 		}
@@ -368,7 +384,8 @@ func Revalidate(plan *Plan, scan *scanner.ScanResult, opts Options) {
 		}
 		op.To = cleanedTo
 
-		if !opts.AllowRename && NormalizeKey(path.Base(op.To), false) != NormalizeKey(path.Base(op.From), false) {
+		allowFileRename := opts.AllowRename || (opts.SmartRename && peek.IsOpaqueFilename(op.From))
+		if !allowFileRename && NormalizeKey(path.Base(op.To), false) != NormalizeKey(path.Base(op.From), false) {
 			op.Status = StatusInvalid
 			op.Warning = "renaming files requires --rename"
 			continue

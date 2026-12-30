@@ -440,3 +440,62 @@ func TestLargeFolderFewShotExamplesAndExtFastTrack(t *testing.T) {
 		t.Fatalf("expected Installers/Chrome.dmg, got %q", resp.Options[0].Operations[80].To)
 	}
 }
+
+func TestExtractFileYearRejectsFutureProductCodes(t *testing.T) {
+	mod2024 := time.Date(2024, 8, 26, 0, 0, 0, 0, time.UTC)
+	if got := ExtractFileYear("2030 매치벨벳 (그레이)_JKB_0484.jpg", mod2024); got != 2024 {
+		t.Fatalf("expected product code 2030 ignored in favor of modTime 2024, got %d", got)
+	}
+	if got := ExtractFileYear("2025_한국사_세특.xlsx", mod2024); got != 2025 {
+		t.Fatalf("expected valid year 2025 extracted from filename, got %d", got)
+	}
+}
+
+func TestSelfAuditSplitsOvercrowdedCatchAllFolderAndDisambiguatesRenames(t *testing.T) {
+	t2026 := time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC)
+	entries := make([]scanner.FileEntry, 0, 15)
+	ops := make([]planner.RawOperation, 0, 15)
+	for i := 0; i < 15; i++ {
+		name := fmt.Sprintf("misc_item_%02d.pdf", i)
+		entries = append(entries, scanner.FileEntry{RelPath: name, Name: name, Ext: ".pdf", SizeBytes: 1024, ModTime: t2026})
+		ops = append(ops, planner.RawOperation{From: name, To: "개인/생활·기타/" + name, Reason: "initial"})
+	}
+	scan := &scanner.ScanResult{Root: "/tmp/audit", Entries: entries}
+
+	var auditCalled atomic.Int32
+	client := NewOpenAICompatClient("https://api.openai.com/v1", "gpt-6-luna", "sk-test")
+	client.HTTPClient = &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			auditCalled.Add(1)
+			return wrapChatJSON(`{
+				"new_folders": [{"name": "법률·규정", "desc": "Legal regulations"}],
+				"reassignments": [{"id": 0, "folder": "법률·규정"}, {"id": 1, "folder": "법률·규정"}]
+			}`), nil
+		}),
+	}
+
+	tax := &stage1Response{
+		Options: []stage1Option{{Title: "Nested Tree", Folders: []stage1Folder{{Name: "개인/생활·기타", Desc: "Misc"}}}},
+	}
+	optOps := [][]planner.RawOperation{ops}
+	err := client.runSelfAuditPass(context.Background(), PlanRequest{Scan: scan}, tax, []map[int]int{nil}, map[int]bool{}, optOps, func(PlanProgress) {})
+	if err != nil {
+		t.Fatalf("runSelfAuditPass failed: %v", err)
+	}
+	if auditCalled.Load() != 1 {
+		t.Fatalf("expected 1 micro-audit call for catch-all folder with 15 files, got %d", auditCalled.Load())
+	}
+	if optOps[0][0].To != "법률·규정/misc_item_00.pdf" || optOps[0][1].To != "법률·규정/misc_item_01.pdf" {
+		t.Fatalf("expected reassigned files moved to 법률·규정, got %+v %+v", optOps[0][0], optOps[0][1])
+	}
+
+	// Verify duplicate smart-renamed destinations auto-disambiguate cleanly.
+	dupOps := []planner.RawOperation{
+		{From: "1.pdf", To: "영수증/결제내역.pdf"},
+		{From: "2.pdf", To: "영수증/결제내역.pdf"},
+	}
+	disambiguateDuplicateDests(dupOps)
+	if dupOps[0].To != "영수증/결제내역.pdf" || dupOps[1].To != "영수증/결제내역_2.pdf" {
+		t.Fatalf("expected disambiguated smart-rename dests, got %+v", dupOps)
+	}
+}

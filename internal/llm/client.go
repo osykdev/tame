@@ -33,7 +33,9 @@ type PlanRequest struct {
 	Scan        *scanner.ScanResult
 	Prompt      string
 	AllowRename bool
-	CurrentPlan *planner.Plan // Non-nil when refining an existing plan (TUI `r`).
+	SmartRename bool              // Allow renaming only opaque/cryptic filenames (e.g. Safari.pdf, 1.pdf).
+	DeepHints   map[string]string // Optional PII-redacted local content/metadata snippets keyed by RelPath.
+	CurrentPlan *planner.Plan     // Non-nil when refining an existing plan (TUI `r`).
 	OnProgress  func(PlanProgress)
 }
 

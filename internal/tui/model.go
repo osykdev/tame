@@ -14,6 +14,7 @@ import (
 	"github.com/osykdev/tame/internal/executor"
 	"github.com/osykdev/tame/internal/history"
 	"github.com/osykdev/tame/internal/llm"
+	"github.com/osykdev/tame/internal/peek"
 	"github.com/osykdev/tame/internal/planner"
 	"github.com/osykdev/tame/internal/scanner"
 	"github.com/osykdev/tame/internal/updater"
@@ -74,6 +75,7 @@ type Options struct {
 	TargetPath    string
 	ScanOpts      scanner.Options
 	PlanOpts      planner.Options
+	DeepPeek      bool
 	Prompt        string
 	Provider      llm.Provider
 	EndpointLabel string
@@ -135,6 +137,9 @@ type Model struct {
 	input   textinput.Model
 
 	scan             *scanner.ScanResult
+	opaqueCount      int
+	deepPeek         bool
+	deepHints        map[string]string
 	plans            []*planner.Plan
 	activePlanIdx    int
 	plan             *planner.Plan
@@ -209,6 +214,7 @@ func NewModel(opts Options) Model {
 		input:           ti,
 		focus:           paneBefore,
 		mode:            modeNormal,
+		deepPeek:        opts.DeepPeek,
 		collapsedByPlan: make(map[int]map[string]bool),
 		collapsed:       make(map[string]bool),
 		planningLabel:   "Analyzing filenames and building 3 organization strategies...",
@@ -336,11 +342,36 @@ func (m Model) planCmd(prompt string, isRefine bool) tea.Cmd {
 	return m.planCmdWithContext(context.Background(), m.planReqID, prompt, isRefine, nil)
 }
 
+func (m Model) activeDeepHints() map[string]string {
+	if !m.deepPeek {
+		return nil
+	}
+	return m.deepHints
+}
+
+func (m *Model) refreshPreflightEstimate() {
+	if m.scan == nil || m.opts.Provider == nil {
+		return
+	}
+	if m.deepPeek && m.deepHints == nil {
+		m.deepHints = peek.ExtractBatch(m.scan)
+	}
+	m.estimatedTokens = m.opts.Provider.EstimateTokens(llm.PlanRequest{
+		Scan:        m.scan,
+		Prompt:      m.opts.Prompt,
+		AllowRename: m.opts.PlanOpts.AllowRename,
+		SmartRename: m.opts.PlanOpts.SmartRename,
+		DeepHints:   m.activeDeepHints(),
+	})
+}
+
 func (m Model) planCmdWithContext(ctx context.Context, reqID int, prompt string, isRefine bool, progressCh chan llm.PlanProgress) tea.Cmd {
 	req := llm.PlanRequest{
 		Scan:        m.scan,
 		Prompt:      prompt,
 		AllowRename: m.opts.PlanOpts.AllowRename,
+		SmartRename: m.opts.PlanOpts.SmartRename,
+		DeepHints:   m.activeDeepHints(),
 	}
 	if isRefine {
 		req.CurrentPlan = m.plan
@@ -502,11 +533,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.statusMsg = "No eligible files found to organize."
 			return m, nil
 		}
-		m.estimatedTokens = m.opts.Provider.EstimateTokens(llm.PlanRequest{
-			Scan:        m.scan,
-			Prompt:      m.opts.Prompt,
-			AllowRename: m.opts.PlanOpts.AllowRename,
-		})
+		m.opaqueCount = peek.CountOpaqueFiles(m.scan)
+		m.deepHints = nil
+		m.refreshPreflightEstimate()
 		m.state = StatePreflight
 		return m, nil
 
@@ -696,11 +725,7 @@ func (m Model) handlePreflightKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.opts.Prompt = strings.TrimSpace(m.input.Value())
 			m.editingPreflight = false
 			m.input.Blur()
-			m.estimatedTokens = m.opts.Provider.EstimateTokens(llm.PlanRequest{
-				Scan:        m.scan,
-				Prompt:      m.opts.Prompt,
-				AllowRename: m.opts.PlanOpts.AllowRename,
-			})
+			m.refreshPreflightEstimate()
 			return m, nil
 		default:
 			var cmd tea.Cmd
@@ -718,6 +743,17 @@ func (m Model) handlePreflightKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m, m.startLogoTick()
 		}
 		return m, tea.Quit
+	case "d":
+		m.deepPeek = !m.deepPeek
+		m.refreshPreflightEstimate()
+		return m, nil
+	case "n":
+		m.opts.PlanOpts.SmartRename = !m.opts.PlanOpts.SmartRename
+		if m.opts.PlanOpts.SmartRename && !m.deepPeek && m.opaqueCount > 0 {
+			m.deepPeek = true
+		}
+		m.refreshPreflightEstimate()
+		return m, nil
 	case "p":
 		m.editingPreflight = true
 		m.input.Placeholder = "e.g. group by project and year"
@@ -779,6 +815,8 @@ func (m *Model) resetToHome() {
 	m.planReqID++
 	m.planProgressCh = nil
 	m.scan = nil
+	m.opaqueCount = 0
+	m.deepHints = nil
 	m.plans = nil
 	m.activePlanIdx = 0
 	m.plan = nil
@@ -807,11 +845,26 @@ func (m Model) viewPreflight() string {
 	b.WriteString("\n")
 	b.WriteString("  " + m.theme.title.Render("tame") + " " + m.theme.meta.Render(displayNFC(m.scan.Root)) + "\n\n")
 
+	privacyLine := "metadata only (file contents are never read or sent)"
+	if m.deepPeek {
+		privacyLine = fmt.Sprintf("Smart Deep Peek ON (%d peeked locally · PII auto-masked)", len(m.deepHints))
+	} else if m.opaqueCount > 0 {
+		privacyLine = fmt.Sprintf("metadata only (%d cryptic files — press [d] for Deep Peek)", m.opaqueCount)
+	}
+
+	renameLine := "OFF (keep original filenames)"
+	if m.opts.PlanOpts.AllowRename {
+		renameLine = "ALL files (--rename)"
+	} else if m.opts.PlanOpts.SmartRename {
+		renameLine = "ON (cryptic filenames only · clear names untouched)"
+	}
+
 	lines := []string{
 		fmt.Sprintf("Files to analyze : %d eligible (%d skipped/protected)", len(m.scan.Entries), len(m.scan.Skipped)),
 		fmt.Sprintf("Existing folders : %d top-level folders available to reuse", len(m.scan.ExistingDirs)),
 		fmt.Sprintf("Provider / Model : %s", m.opts.EndpointLabel),
-		fmt.Sprintf("Privacy mode     : metadata only (file contents are never read or sent)"),
+		fmt.Sprintf("Privacy / Peek   : %s", privacyLine),
+		fmt.Sprintf("Smart rename     : %s", renameLine),
 		fmt.Sprintf("Estimated tokens : ~%d tokens", m.estimatedTokens),
 	}
 	if m.opts.Prompt != "" {
@@ -820,7 +873,7 @@ func (m Model) viewPreflight() string {
 		lines = append(lines, "Instruction      : (auto semantic grouping)")
 	}
 
-	box := m.theme.activeBorder.Width(min(78, max(50, m.width-4))).Render(strings.Join(lines, "\n"))
+	box := m.theme.activeBorder.Width(min(82, max(54, m.width-4))).Render(strings.Join(lines, "\n"))
 	b.WriteString(lipgloss.NewStyle().MarginLeft(2).Render(box) + "\n\n")
 
 	if m.editingPreflight {
@@ -829,9 +882,9 @@ func (m Model) viewPreflight() string {
 	} else {
 		backHint := "[q] quit"
 		if m.launchedFromHome {
-			backHint = "[esc] back to menu   [q] quit"
+			backHint = "[esc] menu   [q] quit"
 		}
-		b.WriteString("  " + m.theme.helpBar.Render("[enter] generate plan   [p] edit instruction   "+backHint) + "\n")
+		b.WriteString("  " + m.theme.helpBar.Render("[enter] organize   [d] deep peek   [n] smart rename   [p] instruction   "+backHint) + "\n")
 	}
 	return b.String()
 }

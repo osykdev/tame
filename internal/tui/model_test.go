@@ -557,6 +557,48 @@ func TestLargeFolderPreflightProgressAndCollapsedOverview(t *testing.T) {
 	}
 }
 
+func TestPreflightDeepPeekAndSmartRenameToggles(t *testing.T) {
+	root := t.TempDir()
+	_ = os.WriteFile(filepath.Join(root, "Safari.pdf"), []byte("pdf"), 0o644)
+	_ = os.WriteFile(filepath.Join(root, "1.txt"), []byte("보험 보장내용표 안내"), 0o644)
+	_ = os.WriteFile(filepath.Join(root, "수강확인서.pdf"), []byte("pdf"), 0o644)
+
+	m := NewModel(Options{
+		TargetPath:    root,
+		ScanOpts:      scanner.Options{},
+		PlanOpts:      planner.DefaultOptions(),
+		Provider:      &fakeProvider{resp: &llm.PlanResponse{Summary: "ok"}},
+		EndpointLabel: "openai/gpt-6-luna",
+		Store:         history.NewStore(t.TempDir()),
+	})
+	next, _ := m.Update(m.scanCmd()())
+	m = next.(Model)
+
+	if m.opaqueCount != 2 {
+		t.Fatalf("expected 2 opaque files detected, got %d", m.opaqueCount)
+	}
+	if !strings.Contains(m.View(), "2 cryptic files") {
+		t.Fatalf("expected cryptic files hint in Preflight:\n%s", m.View())
+	}
+
+	// Pressing 'n' enables Smart Cryptic Rename and auto-enables Deep Peek when opaque files exist.
+	next, _ = m.Update(keyMsg("n"))
+	m = next.(Model)
+	if !m.opts.PlanOpts.SmartRename || !m.deepPeek {
+		t.Fatalf("expected 'n' to enable SmartRename & DeepPeek, smartRename=%v deepPeek=%v", m.opts.PlanOpts.SmartRename, m.deepPeek)
+	}
+	if !strings.Contains(m.View(), "Smart Deep Peek ON") || !strings.Contains(m.View(), "cryptic filenames only") {
+		t.Fatalf("expected Deep Peek & Smart Rename ON in Preflight:\n%s", m.View())
+	}
+
+	// Pressing 'd' toggles Deep Peek back OFF cleanly.
+	next, _ = m.Update(keyMsg("d"))
+	m = next.(Model)
+	if m.deepPeek {
+		t.Fatal("expected 'd' to toggle Deep Peek OFF")
+	}
+}
+
 func TestReviewEscReturnsHomeAndClearsPromptState(t *testing.T) {
 	root := t.TempDir()
 	_ = os.WriteFile(filepath.Join(root, "a.pdf"), []byte("pdf"), 0o644)

@@ -115,17 +115,19 @@ func UnambiguousExtCandidates(scan *scanner.ScanResult, indices []int, minCount 
 	return exts, covered
 }
 
-// ExtractFileYear extracts a plausible 4-digit year (1990..2099) from the filename first,
-// falling back to the file's UTC modification year.
+// ExtractFileYear extracts a plausible 4-digit year (1990..currentYear+1) from the filename first,
+// falling back to the file's UTC modification year. Capping at currentYear+1 prevents product codes
+// like "2030 매치벨벳" or "RTX 2080" from creating bogus future-year folders.
 func ExtractFileYear(nfcRelPath string, modTime time.Time) int {
+	maxYear := time.Now().UTC().Year() + 1
 	base := path.Base(nfcRelPath)
 	if m := reCompactYear.FindStringSubmatch(base); len(m) >= 2 {
-		if y, err := strconv.Atoi(m[1]); err == nil && y >= 1990 && y <= 2099 {
+		if y, err := strconv.Atoi(m[1]); err == nil && y >= 1990 && y <= maxYear {
 			return y
 		}
 	}
 	if m := reYearInName.FindStringSubmatch(base); len(m) >= 2 {
-		if y, err := strconv.Atoi(m[1]); err == nil && y >= 1990 && y <= 2099 {
+		if y, err := strconv.Atoi(m[1]); err == nil && y >= 1990 && y <= maxYear {
 			return y
 		}
 	}

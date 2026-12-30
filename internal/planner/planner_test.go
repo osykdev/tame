@@ -298,3 +298,30 @@ func TestBuildPlansDropsSynonymDuplicatePartitionButKeepsNumberedVariant(t *test
 		t.Errorf("unexpected remaining plans: %s, %s", plans[0].Title, plans[1].Title)
 	}
 }
+
+func TestSmartRenameOnlyAllowsOpaqueFilenamesAndPreservesExtension(t *testing.T) {
+	root := t.TempDir()
+	writeFixture(t, filepath.Join(root, "Safari.pdf"))
+	writeFixture(t, filepath.Join(root, "수강확인서.pdf"))
+	scan, _ := scanner.Scan(root, scanner.Options{})
+
+	opts := DefaultOptions()
+	opts.SmartRename = true
+
+	plan := BuildPlan(scan, "smart rename", "", []RawOperation{
+		{From: "Safari.pdf", To: "영수증/2026-01_카드결제내역", Reason: "decoded from content"},
+		{From: "수강확인서.pdf", To: "교육/renamed_clear_file.pdf", Reason: "should not rename clear name"},
+	}, opts)
+
+	byFrom := map[string]Operation{}
+	for _, op := range plan.Operations {
+		byFrom[op.From] = op
+	}
+
+	if got := byFrom["Safari.pdf"]; got.Status != StatusValid || got.To != "영수증/2026-01_카드결제내역.pdf" {
+		t.Fatalf("expected opaque Safari.pdf smart-renamed with preserved .pdf extension, got %+v", got)
+	}
+	if got := byFrom["수강확인서.pdf"]; got.Status != StatusValid || got.To != "교육/수강확인서.pdf" {
+		t.Fatalf("expected clear filename 수강확인서.pdf kept verbatim under SmartRename, got %+v", got)
+	}
+}
