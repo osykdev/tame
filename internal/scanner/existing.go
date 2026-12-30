@@ -39,11 +39,12 @@ type ExistingDirProfile struct {
 // NamingConvention describes a consistent directory naming pattern detected across
 // meaningful (non-protected, non-generic) top-level existing folders.
 type NamingConvention struct {
-	Pattern     string `json:"pattern"`               // e.g. "numbered_underscore", "numbered_dot", "bracket_prefix", "year", "nested"
-	NextPrefix  string `json:"next_prefix,omitempty"` // e.g. "04_" when 01_..03_ exist
-	CaseStyle   string `json:"case_style,omitempty"`  // "UPPER", "Title", "lower", "Korean", "Mixed"
-	HasNesting  bool   `json:"has_nesting,omitempty"`
-	Summary     string `json:"summary"` // concise human/LLM summary, e.g. `01_UPPERCASE (next: 04_)`
+	Pattern    string   `json:"pattern"`               // e.g. "numbered", "bracket_prefix", "year", "nested"
+	NextPrefix string   `json:"next_prefix,omitempty"` // e.g. "05_" when 01_..04_ exist
+	CaseStyle  string   `json:"case_style,omitempty"`  // "UPPER", "Title Case", "lower", "Korean", "Mixed"
+	HasNesting bool     `json:"has_nesting,omitempty"`
+	Backbone   []string `json:"backbone,omitempty"`    // Exemplar top-level dirs forming this convention (e.g. ["01_DOCUMENT", "02_IMAGE", "03_MUSIC", "04_FILES"])
+	Summary    string   `json:"summary"`               // concise human/LLM summary, e.g. `"01_..." UPPER (next: 05_)`
 }
 
 var projectMarkerFiles = map[string]struct{}{
@@ -307,14 +308,23 @@ func DetectNamingConvention(profiles []ExistingDirProfile) *NamingConvention {
 	hasNesting := hasNestingCount*2 >= total
 
 	// 1. Check numbered prefix convention (e.g. 01_WORK, 02_FINANCE or 01_업무, 02_금융).
+	// Supports BOTH:
+	//   (a) Majority rule: >= 2 numbered dirs forming >= 60% of meaningful top-level dirs
+	//   (b) Sequential backbone rule: >= 3 distinct numbered dirs sharing the same separator &
+	//       padding style starting near 0 or 1 (e.g. 01_DOCUMENT..04_FILES), even when many
+	//       ad-hoc/outlier folders sit alongside them in the same root.
 	type numInfo struct {
-		num   int
-		width int
-		sep   string
-		rest  string
+		relPath string
+		num     int
+		width   int
+		sep     string
+		rest    string
 	}
-	var numbered []numInfo
-	sepCounts := make(map[string]int)
+	type numGroupKey struct {
+		sep    string
+		padded bool
+	}
+	groups := make(map[numGroupKey][]numInfo)
 	for _, p := range topMeaningful {
 		if m := reNumberedPrefix.FindStringSubmatch(p.RelPath); m != nil {
 			// Avoid misclassifying 4-digit years (handled separately).
@@ -325,28 +335,74 @@ func DetectNamingConvention(profiles []ExistingDirProfile) *NamingConvention {
 			if err != nil {
 				continue
 			}
-			numbered = append(numbered, numInfo{
-				num:   n,
-				width: len(m[1]),
-				sep:   m[2],
-				rest:  strings.TrimSpace(m[3]),
-			})
-			sepCounts[m[2]]++
+			ni := numInfo{
+				relPath: p.RelPath,
+				num:     n,
+				width:   len(m[1]),
+				sep:     m[2],
+				rest:    strings.TrimSpace(m[3]),
+			}
+			key := numGroupKey{sep: ni.sep, padded: ni.width >= 2}
+			groups[key] = append(groups[key], ni)
 		}
 	}
-	if len(numbered)*100 >= total*60 {
-		domSep := "_"
-		bestCnt := 0
-		for s, c := range sepCounts {
-			if c > bestCnt {
-				bestCnt = c
-				domSep = s
+
+	var bestKey numGroupKey
+	var bestGroup []numInfo
+	bestDistinct := 0
+	for k, g := range groups {
+		uniq := make(map[int]struct{}, len(g))
+		for _, ni := range g {
+			uniq[ni.num] = struct{}{}
+		}
+		d := len(uniq)
+		better := false
+		if d > bestDistinct {
+			better = true
+		} else if d == bestDistinct && len(g) > len(bestGroup) {
+			better = true
+		} else if d == bestDistinct && len(g) == len(bestGroup) && k.padded && !bestKey.padded {
+			better = true
+		} else if d == bestDistinct && len(g) == len(bestGroup) && k.padded == bestKey.padded && k.sep == "_" && bestKey.sep != "_" {
+			better = true
+		}
+		if better {
+			bestKey = k
+			bestGroup = g
+			bestDistinct = d
+		}
+	}
+
+	isMajorityNumbered := len(bestGroup) >= 2 && len(bestGroup)*100 >= total*60
+	isSequentialBackbone := false
+	if bestDistinct >= 3 {
+		minNum, maxNum := bestGroup[0].num, bestGroup[0].num
+		for _, ni := range bestGroup[1:] {
+			if ni.num < minNum {
+				minNum = ni.num
+			}
+			if ni.num > maxNum {
+				maxNum = ni.num
 			}
 		}
+		if minNum <= 1 && maxNum <= bestDistinct+3 {
+			isSequentialBackbone = true
+		}
+	}
+
+	if isMajorityNumbered || isSequentialBackbone {
+		sort.Slice(bestGroup, func(i, j int) bool {
+			if bestGroup[i].num != bestGroup[j].num {
+				return bestGroup[i].num < bestGroup[j].num
+			}
+			return bestGroup[i].relPath < bestGroup[j].relPath
+		})
+		domSep := bestKey.sep
 		maxNum := 0
 		padWidth := 0
-		rests := make([]string, 0, len(numbered))
-		for _, ni := range numbered {
+		rests := make([]string, 0, len(bestGroup))
+		backbone := make([]string, 0, min(len(bestGroup), 12))
+		for _, ni := range bestGroup {
 			if ni.num > maxNum {
 				maxNum = ni.num
 			}
@@ -354,6 +410,9 @@ func DetectNamingConvention(profiles []ExistingDirProfile) *NamingConvention {
 				padWidth = ni.width
 			}
 			rests = append(rests, ni.rest)
+			if len(backbone) < 12 {
+				backbone = append(backbone, ni.relPath)
+			}
 		}
 		nextPrefix := fmt.Sprintf("%d%s", maxNum+1, domSep)
 		if padWidth >= 2 {
@@ -370,6 +429,7 @@ func DetectNamingConvention(profiles []ExistingDirProfile) *NamingConvention {
 			NextPrefix: nextPrefix,
 			CaseStyle:  caseStyle,
 			HasNesting: hasNesting,
+			Backbone:   backbone,
 			Summary:    summary,
 		}
 	}
@@ -377,11 +437,15 @@ func DetectNamingConvention(profiles []ExistingDirProfile) *NamingConvention {
 	// 2. Check year-based folders (e.g. 2024년, 2025년 or 2024, 2025).
 	yearCount := 0
 	withKorSuffix := 0
+	var yearBackbone []string
 	for _, p := range topMeaningful {
 		if m := reYearDir.FindStringSubmatch(p.RelPath); m != nil {
 			yearCount++
 			if m[2] == "년" {
 				withKorSuffix++
+			}
+			if len(yearBackbone) < 10 {
+				yearBackbone = append(yearBackbone, p.RelPath)
 			}
 		}
 	}
@@ -394,21 +458,27 @@ func DetectNamingConvention(profiles []ExistingDirProfile) *NamingConvention {
 			Pattern:    "year",
 			CaseStyle:  label,
 			HasNesting: hasNesting,
+			Backbone:   yearBackbone,
 			Summary:    label + " chronological folders",
 		}
 	}
 
 	// 3. Check bracket prefix convention (e.g. [업무] ..., [개인] ...).
 	bracketCount := 0
+	var bracketBackbone []string
 	for _, p := range topMeaningful {
 		if reBracketPrefix.MatchString(p.RelPath) {
 			bracketCount++
+			if len(bracketBackbone) < 10 {
+				bracketBackbone = append(bracketBackbone, p.RelPath)
+			}
 		}
 	}
 	if bracketCount*100 >= total*60 {
 		return &NamingConvention{
 			Pattern:    "bracket_prefix",
 			HasNesting: hasNesting,
+			Backbone:   bracketBackbone,
 			Summary:    `"[Category] Name" prefix style`,
 		}
 	}

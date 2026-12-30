@@ -126,3 +126,45 @@ func TestSanitizeStage1RelabelsFlatNestedTreeToByTopic(t *testing.T) {
 		t.Errorf("expected genuinely nested 'Nested Tree' to keep its title, got %q", resp.Options[1].Title)
 	}
 }
+
+func TestStage1PromptIncludesBackboneAndPeerExtensionForMatchExisting(t *testing.T) {
+	scan := &scanner.ScanResult{
+		Root: "/tmp/test",
+		Entries: []scanner.FileEntry{
+			{RelPath: "contract.pdf", Ext: ".pdf", SizeBytes: 1024},
+			{RelPath: "main.py", Ext: ".py", SizeBytes: 512},
+			{RelPath: "schema.sql", Ext: ".sql", SizeBytes: 512},
+		},
+		ExistingDirProfiles: []scanner.ExistingDirProfile{
+			{RelPath: "01_DOCUMENT", Depth: 1, FileCount: 10},
+			{RelPath: "02_IMAGE", Depth: 1, FileCount: 5},
+			{RelPath: "03_MUSIC", Depth: 1, FileCount: 3},
+			{RelPath: "04_FILES", Depth: 1, FileCount: 8},
+			{RelPath: "stitch", Depth: 1, FileCount: 2, IsOutlier: true},
+		},
+		ExistingConvention: &scanner.NamingConvention{
+			Pattern:    "numbered",
+			NextPrefix: "05_",
+			CaseStyle:  "UPPER",
+			Backbone:   []string{"01_DOCUMENT", "02_IMAGE", "03_MUSIC", "04_FILES"},
+			Summary:    `"01_..." UPPER (next: 05_)`,
+		},
+	}
+	req := PlanRequest{Scan: scan}
+	sum := BuildClusterSummary(scan)
+	msgs := buildUnifiedStage1Messages(req, sum, nil, []int{0, 1, 2}, false, nil)
+	if len(msgs) != 2 {
+		t.Fatalf("expected 2 messages, got %d", len(msgs))
+	}
+	sys := msgs[0].Content
+	for _, want := range []string{
+		"05_",
+		"01_DOCUMENT, 02_IMAGE, 03_MUSIC, 04_FILES",
+		"EXTEND TOP-LEVEL PEERS",
+		"CREATE 1-3 NEW TOP-LEVEL PEER FOLDERS",
+	} {
+		if !strings.Contains(sys, want) {
+			t.Errorf("expected stage 1 system prompt to contain %q", want)
+		}
+	}
+}

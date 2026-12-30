@@ -1047,25 +1047,35 @@ func buildUnifiedStage1Messages(
 		if existingConv != nil {
 			nextNote := ""
 			if existingConv.NextPrefix != "" {
-				nextNote = fmt.Sprintf(` Start new top-level folders from %q onward.`, existingConv.NextPrefix)
+				nextNote = fmt.Sprintf(` Start newly created top-level peer folders from %q onward (e.g. %sDEVELOP, %sVIDEO — ONLY for domains genuinely present in these files, matching the backbone's exact prefix, casing, and language).`, existingConv.NextPrefix, existingConv.NextPrefix, existingConv.NextPrefix)
 			}
-			convGuidance = fmt.Sprintf(`ROOT CONVENTION DETECTED (%s): Apply this root naming convention ONLY to newly created TOP-LEVEL folders.%s For NEW CHILD SUBFOLDERS inside an existing trunk (e.g. "01_DOCUMENT/..."), do NOT apply the root numbering unless that parent explicitly has a "child_convention" — otherwise use clean, natural names in "folder_language" (e.g. "01_DOCUMENT/교육·수업", "01_DOCUMENT/금융·세무", NEVER starting randomly at "02_").`, existingConv.Summary, nextNote)
+			backboneNote := ""
+			if len(existingConv.Backbone) > 0 {
+				backboneNote = fmt.Sprintf(` (backbone: [%s])`, strings.Join(existingConv.Backbone, ", "))
+			}
+			convGuidance = fmt.Sprintf(`ROOT CONVENTION DETECTED (%s%s): Apply this EXACT root naming convention (prefix, casing, and language) ONLY to newly created TOP-LEVEL peer folders.%s For NEW CHILD SUBFOLDERS inside an existing or new trunk (e.g. "01_DOCUMENT/...", "05_DEVELOP/..."), do NOT apply the root numbering unless that parent explicitly has a "child_convention" — otherwise use clean, natural names in "folder_language" (e.g. "01_DOCUMENT/교육·수업", "01_DOCUMENT/금융·세무", NEVER starting randomly at "02_").`, existingConv.Summary, backboneNote, nextNote)
 		}
 		if meaningfulExistingCount >= 2 && !singleOption && req.CurrentPlan == nil {
 			existingDirRule = fmt.Sprintf(`
 - EXISTING DIRECTORY INTELLIGENCE (CRITICAL — %d meaningful existing folders found in "existing_dir_profiles"):
-   * MAKE OPTION 1 titled "Match Existing" AS HIGH-QUALITY AS A NESTED TREE:
+   * MAKE OPTION 1 titled "Match Existing" AS HIGH-QUALITY AS A NESTED TREE — BOTH REUSING AND SMARTLY EXTENDING THE EXISTING STRUCTURE:
      1. BROAD EXISTING TRUNKS -> 2-LEVEL SUBTOPICS UPFRONT: Whenever a broad existing top-level category (e.g. "01_DOCUMENT", "02_IMAGE", "04_FILES", "Documents", "Images") will receive many diverse files (>15 mixed files), DO NOT dump them all flat into that single parent folder! Use it as the **Parent Trunk** and create 3-5 clean, MUTUALLY EXCLUSIVE 2-level child folders inside it upfront (e.g. "01_DOCUMENT/교육·수업", "01_DOCUMENT/학생기록", "01_DOCUMENT/금융·세무", "01_DOCUMENT/주거·대출", "02_IMAGE/카메라 사진", "02_IMAGE/AI 생성 이미지", "02_IMAGE/그래픽·자료") alongside any matching existing child folders!
-     2. STRICT SCOPE GUARD FOR NARROW & OUTLIER FOLDERS:
+     2. EXTEND TOP-LEVEL PEERS FOR GENUINELY MISSING MAJOR DOMAINS (DO NOT CRAM EVERYTHING INTO EXISTING TRUNKS):
+        - Inspect the semantic boundaries of the existing top-level trunks (e.g. "01_DOCUMENT" = general/office/personal documents, "02_IMAGE" = photos/graphics, "03_MUSIC" = audio/music, "04_FILES" = installers/general downloads).
+        - Whenever these files contain a **major, distinct peer-level domain** (e.g. >= 5 files or a clear functional category such as software development/code/scripts/configs/datasets, video recordings, 3D/design projects, etc.) that does NOT cleanly fit inside an existing trunk — or would otherwise be awkwardly shoehorned into "01_DOCUMENT/개발·IT" or "04_FILES" — **CREATE 1-3 NEW TOP-LEVEL PEER FOLDERS** at the exact same abstraction level following the detected root convention! (e.g., alongside "01_DOCUMENT".."04_FILES", promote code/dev/data files into a new "05_DEVELOP" — and if it holds >15 diverse files, organize it with clean 2-level subtopics inside it too!).
+        - GUARDRAILS FOR NEW TOP-LEVEL FOLDERS:
+          * NEVER create a synonym duplicate of an existing trunk (e.g. NEVER create "05_DOCS" when "01_DOCUMENT" exists, or "05_PHOTO" when "02_IMAGE" exists).
+          * NEVER promote tiny 1-2 file niches or narrow document subtopics (like "05_영수증") to depth 1 — keep document subtopics as depth-2 subfolders inside "01_DOCUMENT/..." and only promote genuinely distinct peer-level domains.
+     3. STRICT SCOPE GUARD FOR NARROW & OUTLIER FOLDERS:
         - Existing depth-2 subfolders with narrow, specific names (e.g. "03_MUSIC/01_결혼식샘플", "01_DOCUMENT/진우♡정은 예식자료", "어머니강의노트/...") MUST ONLY receive files whose name/content **explicitly and specifically** matches that narrow topic! NEVER dump general music into a wedding-sample subfolder, and NEVER dump non-installer data/code into an "INSTALL" subfolder.
-        - Top-level folders marked "outlier": true (e.g. a project/app folder like "stitch" sitting alongside numbered "01_...".."04_..." trunks) are narrow special-purpose folders — ONLY route files into them on an exact, unmistakable match; NEVER use an outlier folder as a generic catch-all!
+        - Top-level folders marked "outlier": true (e.g. a project/app folder like "stitch" or ad-hoc folder sitting alongside numbered "01_...".."04_..." trunks) are narrow special-purpose folders — ONLY route files into them on an exact, unmistakable match; NEVER use an outlier folder as a generic catch-all!
         - NEVER force files into vague placeholder folders ("generic": true, e.g. "새 폴더", "temp", "etc").
-     3. %s
-     4. ZERO ROOT STRANDING: NEVER leave files unassigned at root (-1) in "Match Existing". Every single file and cluster must fit into an existing trunk/subfolder or a clean new folder!
+     4. %s
+     5. ZERO ROOT STRANDING: NEVER leave files unassigned at root (-1) in "Match Existing". Every single file and cluster must fit into an existing trunk/subfolder or a clean new peer folder!
    * MAKE OPTIONS 2 & 3 two distinct fresh alternatives (e.g. Option 2 "Nested Tree" as a pure topic-driven 2-level tree with 4-6 broad parents -> clean child subtopics independent of existing folder names, and Option 3 "Year & Topic" or "By Purpose" / "Numbered"). NEVER label a flat 1-level folder list as "Nested Tree" — if an option uses flat 1-level folders, title it "By Topic", "By Purpose", or "Numbered"!`, meaningfulExistingCount, strings.TrimSpace(convGuidance))
 		} else {
 			existingDirRule = fmt.Sprintf(`
-- EXISTING DIRECTORY REUSE: Inspect "existing_dir_profiles" (path, samples, exts). Reuse matching existing depth-1 or depth-2 folders instead of creating synonym duplicates, respect strict topic scope on narrow subfolders and "outlier": true folders, and NEVER force files into unrelated or generic placeholder folders ("generic": true).
+- EXISTING DIRECTORY REUSE: Inspect "existing_dir_profiles" (path, samples, exts). Reuse matching existing depth-1 or depth-2 folders instead of creating synonym duplicates, extend with new peer-level top folders following the detected convention when a major domain does not fit existing trunks, respect strict topic scope on narrow subfolders and "outlier": true folders, and NEVER force files into unrelated or generic placeholder folders ("generic": true).
    * %s`, convGuidance)
 		}
 	}
