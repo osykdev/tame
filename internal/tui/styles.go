@@ -2,6 +2,9 @@ package tui
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
 
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
@@ -99,6 +102,45 @@ func formatBytes(n int64) string {
 
 func displayNFC(s string) string {
 	return norm.NFC.String(s)
+}
+
+func displayShortPath(p string) string {
+	nfc := displayNFC(p)
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		homeNFC := displayNFC(filepath.Clean(home))
+		if nfc == homeNFC {
+			return "~"
+		}
+		if strings.HasPrefix(nfc, homeNFC+string(filepath.Separator)) {
+			return "~" + strings.TrimPrefix(nfc, homeNFC)
+		}
+	}
+	return nfc
+}
+
+func formatNumber(n int) string {
+	if n < 0 {
+		return "-" + formatNumber(-n)
+	}
+	s := fmt.Sprintf("%d", n)
+	if len(s) <= 3 {
+		return s
+	}
+	var out strings.Builder
+	rem := len(s) % 3
+	if rem > 0 {
+		out.WriteString(s[:rem])
+		if len(s) > rem {
+			out.WriteByte(',')
+		}
+	}
+	for i := rem; i < len(s); i += 3 {
+		if i > rem {
+			out.WriteByte(',')
+		}
+		out.WriteString(s[i : i+3])
+	}
+	return out.String()
 }
 
 func truncateStr(s string, maxCols int) string {

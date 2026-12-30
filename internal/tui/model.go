@@ -899,62 +899,121 @@ func (m *Model) resetToHome() {
 func (m Model) viewPreflight() string {
 	var b strings.Builder
 	b.WriteString("\n")
-	b.WriteString("  " + m.theme.title.Render("tame") + " " + m.theme.meta.Render(displayNFC(m.scan.Root)) + "\n\n")
+	b.WriteString("  " + m.theme.title.Render("tame") + "  " + m.theme.meta.Render(displayShortPath(m.scan.Root)) + "\n\n")
 
-	privacyLine := m.theme.dimText.Render("metadata only (file contents are never read or sent)")
-	if m.deepPeek {
-		if len(m.deepHints) > 0 {
-			privacyLine = m.theme.statusOK.Render("ON") + fmt.Sprintf(" (Smart Deep Peek · %d peeked locally · PII auto-masked)", len(m.deepHints))
-		} else {
-			privacyLine = m.theme.statusOK.Render("ON") + " " + m.theme.dimText.Render("(Smart Deep Peek · no unreadable files to peek)")
-		}
-	} else if m.opaqueCount > 0 {
-		privacyLine = fmt.Sprintf("metadata only (%s · [d] Deep Peek)",
-			m.theme.statusWarn.Render(fmt.Sprintf("%d unreadable filenames", m.opaqueCount)),
-		)
+	boxW := min(80, max(58, m.width-4))
+	innerW := boxW - 2 // Padding(0, 1) consumes 2 columns inside Width(boxW)
+
+	// Line 1: compact high-signal summary strip.
+	summaryParts := []string{
+		fmt.Sprintf("%s files", formatNumber(len(m.scan.Entries))),
+	}
+	if len(m.scan.ExistingDirs) == 1 {
+		summaryParts = append(summaryParts, "1 existing folder")
+	} else if len(m.scan.ExistingDirs) > 1 {
+		summaryParts = append(summaryParts, fmt.Sprintf("%d existing folders", len(m.scan.ExistingDirs)))
+	}
+	summaryParts = append(summaryParts,
+		m.opts.EndpointLabel,
+		fmt.Sprintf("~%s tokens", formatNumber(m.estimatedTokens)),
+	)
+	summaryLine := m.theme.folderRow.Render(truncateStr(strings.Join(summaryParts, " · "), innerW))
+	divider := m.theme.dimText.Render(strings.Repeat("─", innerW))
+
+	// Helper for aligned interactive option rows: [k] Label         STATE  Detail
+	const (
+		labelW = 14
+		stateW = 5
+	)
+	detailBudget := max(16, innerW-4-labelW-stateW-2)
+	optRow := func(key, label, statePlain string, stateStyled, detailStyled string) string {
+		kPart := m.theme.paneTitle.Render("[" + key + "]")
+		lPad := max(1, labelW-lipgloss.Width(label))
+		sPad := max(1, stateW-lipgloss.Width(statePlain))
+		return fmt.Sprintf("%s %s%s%s%s%s", kPart, label, strings.Repeat(" ", lPad), stateStyled, strings.Repeat(" ", sPad), detailStyled)
 	}
 
-	renameLine := m.theme.dimText.Render("OFF (keep original filenames)")
-	if m.opts.PlanOpts.AllowRename {
-		renameLine = m.theme.statusWarn.Render("ALL") + " (rename all files via --rename)"
-	} else if m.opts.PlanOpts.SmartRename {
-		renameLine = m.theme.statusOK.Render("ON") + " (unreadable filenames only · clear names untouched)"
+	// [d] Deep Peek
+	var peekStatePlain, peekStateStyled, peekDetail string
+	if m.deepPeek {
+		peekStatePlain = "ON"
+		peekStateStyled = m.theme.statusOK.Render("ON")
+		if len(m.deepHints) > 0 {
+			peekDetail = truncateStr(fmt.Sprintf("%d peeked locally · PII masked", len(m.deepHints)), detailBudget)
+		} else {
+			peekDetail = m.theme.dimText.Render(truncateStr("no unreadable files to peek", detailBudget))
+		}
+	} else {
+		peekStatePlain = "OFF"
+		peekStateStyled = m.theme.dimText.Render("OFF")
+		if m.opaqueCount > 0 {
+			note := fmt.Sprintf("%d unreadable files", m.opaqueCount)
+			peekDetail = m.theme.dimText.Render("metadata only · ") + m.theme.statusWarn.Render(truncateStr(note, max(8, detailBudget-16)))
+		} else {
+			peekDetail = m.theme.dimText.Render(truncateStr("metadata only (contents never read)", detailBudget))
+		}
+	}
+
+	// [n] Smart Rename
+	var renStatePlain, renStateStyled, renDetail string
+	switch {
+	case m.opts.PlanOpts.AllowRename:
+		renStatePlain = "ALL"
+		renStateStyled = m.theme.statusWarn.Render("ALL")
+		renDetail = truncateStr("rename all files (--rename)", detailBudget)
+	case m.opts.PlanOpts.SmartRename:
+		renStatePlain = "ON"
+		renStateStyled = m.theme.statusOK.Render("ON")
+		if len(m.opaqueSamples) > 0 {
+			maxShow := min(2, len(m.opaqueSamples))
+			sample := strings.Join(m.opaqueSamples[:maxShow], ", ")
+			if m.opaqueCount > maxShow {
+				sample += ", …"
+			}
+			renDetail = truncateStr(fmt.Sprintf("%d unreadable (%s)", m.opaqueCount, sample), detailBudget)
+		} else if m.opaqueCount > 0 {
+			renDetail = truncateStr(fmt.Sprintf("%d unreadable filenames only", m.opaqueCount), detailBudget)
+		} else {
+			renDetail = m.theme.dimText.Render(truncateStr("no unreadable filenames found", detailBudget))
+		}
+	default:
+		renStatePlain = "OFF"
+		renStateStyled = m.theme.dimText.Render("OFF")
+		renDetail = m.theme.dimText.Render(truncateStr("keep original filenames", detailBudget))
+	}
+
+	// [p] Instruction
+	var instrStatePlain, instrStateStyled, instrDetail string
+	if m.opts.Prompt != "" {
+		instrStatePlain = "SET"
+		instrStateStyled = m.theme.renameBadge.Render("SET")
+		instrDetail = truncateStr(fmt.Sprintf("%q", m.opts.Prompt), detailBudget)
+	} else {
+		instrStatePlain = "—"
+		instrStateStyled = m.theme.dimText.Render("—")
+		instrDetail = m.theme.dimText.Render(truncateStr("Auto semantic grouping", detailBudget))
 	}
 
 	lines := []string{
-		fmt.Sprintf("Files to analyze : %d eligible (%d skipped/protected)", len(m.scan.Entries), len(m.scan.Skipped)),
-		fmt.Sprintf("Existing folders : %d top-level folders available to reuse", len(m.scan.ExistingDirs)),
-		fmt.Sprintf("Provider / Model : %s", m.opts.EndpointLabel),
-		fmt.Sprintf("Privacy / Peek   : %s", privacyLine),
-		fmt.Sprintf("Smart rename     : %s", renameLine),
-	}
-	if len(m.opaqueSamples) > 0 {
-		sampleText := strings.Join(m.opaqueSamples, ", ")
-		if rem := m.opaqueCount - len(m.opaqueSamples); rem > 0 {
-			sampleText += fmt.Sprintf(" (+%d more)", rem)
-		}
-		boxInner := min(84, max(56, m.width-4)) - 4
-		lines = append(lines, "Unreadable files : "+m.theme.dimText.Render(truncateStr(sampleText, max(20, boxInner-19))))
-	}
-	lines = append(lines, fmt.Sprintf("Estimated tokens : ~%d tokens", m.estimatedTokens))
-	if m.opts.Prompt != "" {
-		lines = append(lines, fmt.Sprintf("Instruction      : %q", m.opts.Prompt))
-	} else {
-		lines = append(lines, "Instruction      : "+m.theme.dimText.Render("(auto semantic grouping)"))
+		summaryLine,
+		divider,
+		optRow("d", "Deep Peek", peekStatePlain, peekStateStyled, peekDetail),
+		optRow("n", "Smart Rename", renStatePlain, renStateStyled, renDetail),
+		optRow("p", "Instruction", instrStatePlain, instrStateStyled, instrDetail),
 	}
 
-	box := m.theme.activeBorder.Width(min(84, max(56, m.width-4))).Render(strings.Join(lines, "\n"))
+	box := m.theme.activeBorder.Width(boxW).Render(strings.Join(lines, "\n"))
 	b.WriteString(lipgloss.NewStyle().MarginLeft(2).Render(box) + "\n\n")
 
 	if m.editingPreflight {
 		b.WriteString("  Instruction: " + m.input.View() + "\n")
-		b.WriteString("  " + m.theme.helpBar.Render("[enter] save instruction   [esc] cancel") + "\n")
+		b.WriteString("  " + m.theme.helpBar.Render("[enter] save   [esc] cancel") + "\n")
 	} else {
 		backHint := "[q] quit"
 		if m.launchedFromHome {
-			backHint = "[esc] menu   [q] quit"
+			backHint = "[esc] menu    [q] quit"
 		}
-		b.WriteString("  " + m.theme.helpBar.Render("[enter] organize   [d] deep peek   [n] smart rename   [p] instruction   "+backHint) + "\n")
+		b.WriteString("  " + m.theme.helpBar.Render("[enter] organize    "+backHint) + "\n")
 	}
 	return b.String()
 }

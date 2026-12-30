@@ -25,6 +25,7 @@ type homeMenuItem struct {
 type folderOption struct {
 	label    string
 	path     string
+	section  string // "quick", "recent", or "other"
 	isDir    bool
 	isRecent bool
 }
@@ -213,7 +214,7 @@ func (m *Model) enterFolderPicker() {
 	cwd, _ := os.Getwd()
 	seenPaths := make(map[string]bool)
 
-	addIfExists := func(label, p string, isRecent bool) {
+	addIfExists := func(label, p, section string, isRecent bool) {
 		if p == "" {
 			return
 		}
@@ -226,6 +227,7 @@ func (m *Model) enterFolderPicker() {
 			m.picker.quickItems = append(m.picker.quickItems, folderOption{
 				label:    label,
 				path:     cleanP,
+				section:  section,
 				isDir:    true,
 				isRecent: isRecent,
 			})
@@ -233,12 +235,12 @@ func (m *Model) enterFolderPicker() {
 	}
 
 	if home != "" {
-		addIfExists("~/Downloads", filepath.Join(home, "Downloads"), false)
-		addIfExists("~/Desktop", filepath.Join(home, "Desktop"), false)
-		addIfExists("~/Documents", filepath.Join(home, "Documents"), false)
+		addIfExists("Downloads", filepath.Join(home, "Downloads"), "quick", false)
+		addIfExists("Desktop", filepath.Join(home, "Desktop"), "quick", false)
+		addIfExists("Documents", filepath.Join(home, "Documents"), "quick", false)
 	}
 	if cwd != "" {
-		addIfExists("Current directory", cwd, false)
+		addIfExists("Current directory", cwd, "quick", false)
 	}
 	// Populate up to 3 recent unique directories from transaction history.
 	if m.opts.Store != nil {
@@ -256,19 +258,16 @@ func (m *Model) enterFolderPicker() {
 					continue
 				}
 				if fi, err := os.Stat(cleanRoot); err == nil && fi.IsDir() {
-					label := filepath.Base(cleanRoot)
-					if home != "" && strings.HasPrefix(cleanRoot, home+string(filepath.Separator)) {
-						label = "~/" + strings.TrimPrefix(cleanRoot, home+string(filepath.Separator))
-					}
-					addIfExists(label, cleanRoot, true)
+					label := displayNFC(filepath.Base(cleanRoot))
+					addIfExists(label, cleanRoot, "recent", true)
 					recentAdded++
 				}
 			}
 		}
 	}
 	m.picker.quickItems = append(m.picker.quickItems,
-		folderOption{label: "Browse directories…", path: "__browse__"},
-		folderOption{label: "Type a custom path…", path: "__type__"},
+		folderOption{label: "Browse directories…", path: "__browse__", section: "other"},
+		folderOption{label: "Type a custom path…", path: "__type__", section: "other"},
 	)
 
 	if home != "" {
@@ -598,9 +597,10 @@ func (m Model) handleFolderPickerKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 func (m Model) viewFolderPicker() string {
 	var b strings.Builder
 	b.WriteString("\n")
-	b.WriteString("  " + m.theme.title.Render("tame · Choose a Folder") + "\n\n")
+	b.WriteString("  " + m.theme.title.Render("tame") + " " + m.theme.dimText.Render("·") + " " + m.theme.paneTitle.Render("Choose a Folder") + "\n\n")
 
-	boxW := min(78, max(52, m.width-4))
+	boxW := min(78, max(54, m.width-4))
+	innerW := boxW - 2 // Padding(0, 1) consumes 2 columns inside Width(boxW)
 	var content strings.Builder
 
 	if m.picker.typingPath {
@@ -608,39 +608,68 @@ func (m Model) viewFolderPicker() string {
 		content.WriteString("Path: " + m.input.View() + "\n")
 		content.WriteString(m.theme.dimText.Render("Supports ~ expansion and Tab completion (e.g. ~/Dow<Tab>)") + "\n")
 		if m.picker.completionHint != "" {
-			content.WriteString(m.theme.renameBadge.Render(truncateStr(m.picker.completionHint, boxW-6)) + "\n")
+			content.WriteString(m.theme.renameBadge.Render(truncateStr(m.picker.completionHint, innerW)) + "\n")
 		}
 	} else if m.picker.browseMode {
-		content.WriteString(m.theme.paneTitle.Render(truncateStr(m.picker.currentDir, boxW-6)) + "\n\n")
+		content.WriteString(m.theme.paneTitle.Render(truncateStr(displayShortPath(m.picker.currentDir), innerW)) + "\n")
+		content.WriteString(m.theme.dimText.Render(strings.Repeat("─", innerW)) + "\n")
 		vis := max(8, m.height-12)
 		start := m.picker.offset
 		end := min(len(m.picker.browseItems), start+vis)
 		for i := start; i < end; i++ {
 			item := m.picker.browseItems[i]
-			prefix := "  "
-			label := item.label
+			label := truncateStr(item.label, max(12, innerW-2))
 			if i == m.picker.cursor {
-				prefix = "▸ "
-				label = m.theme.paneTitle.Render(item.label)
+				line := m.theme.cursorRow.Render("▸ ") + m.theme.paneTitle.Background(m.theme.highlightBg).Render(label)
+				content.WriteString(m.theme.cursorRow.Width(innerW).MaxWidth(innerW).Render(line) + "\n")
+			} else {
+				content.WriteString("  " + label + "\n")
 			}
-			content.WriteString(prefix + label + "\n")
 		}
 	} else {
+		const labelColW = 22
+		pathBudget := max(14, innerW-2-labelColW)
+		sectionHeader := m.theme.dimText.Bold(true)
+		lastSection := ""
+
 		for i, item := range m.picker.quickItems {
-			prefix := "  "
-			label := item.label
-			if i == m.picker.cursor {
-				prefix = "▸ "
-				label = m.theme.paneTitle.Render(item.label)
-			}
-			if item.isDir {
-				tag := ""
-				if item.isRecent {
-					tag = m.theme.renameBadge.Render("[recent]") + " "
+			if item.section != lastSection {
+				if lastSection != "" {
+					content.WriteString("\n")
 				}
-				content.WriteString(fmt.Sprintf("%s%s%s  %s\n", prefix, tag, label, m.theme.dimText.Render(truncateStr(item.path, max(16, boxW-34)))))
+				switch item.section {
+				case "quick":
+					content.WriteString(sectionHeader.Render("QUICK ACCESS") + "\n")
+				case "recent":
+					content.WriteString(sectionHeader.Render("RECENT") + "\n")
+				case "other":
+					content.WriteString(m.theme.dimText.Render(strings.Repeat("─", innerW)) + "\n")
+				}
+				lastSection = item.section
+			}
+
+			isCur := i == m.picker.cursor
+			labelTxt := truncateStr(item.label, labelColW-2)
+
+			if item.isDir {
+				pad := max(2, labelColW-lipgloss.Width(labelTxt))
+				shortPath := truncateStr(displayShortPath(item.path), pathBudget)
+				if isCur {
+					line := m.theme.cursorRow.Render("▸ ") +
+						m.theme.paneTitle.Background(m.theme.highlightBg).Render(labelTxt) +
+						m.theme.cursorRow.Render(strings.Repeat(" ", pad)) +
+						m.theme.dimText.Background(m.theme.highlightBg).Render(shortPath)
+					content.WriteString(m.theme.cursorRow.Width(innerW).MaxWidth(innerW).Render(line) + "\n")
+				} else {
+					content.WriteString("  " + labelTxt + strings.Repeat(" ", pad) + m.theme.dimText.Render(shortPath) + "\n")
+				}
 			} else {
-				content.WriteString(fmt.Sprintf("%s%s\n", prefix, label))
+				if isCur {
+					line := m.theme.cursorRow.Render("▸ ") + m.theme.paneTitle.Background(m.theme.highlightBg).Render(labelTxt)
+					content.WriteString(m.theme.cursorRow.Width(innerW).MaxWidth(innerW).Render(line) + "\n")
+				} else {
+					content.WriteString("  " + labelTxt + "\n")
+				}
 			}
 		}
 	}
@@ -653,11 +682,11 @@ func (m Model) viewFolderPicker() string {
 	b.WriteString(lipgloss.NewStyle().MarginLeft(2).Render(box) + "\n\n")
 
 	if m.picker.typingPath {
-		b.WriteString("  " + m.theme.helpBar.Render("[tab] autocomplete   [enter] open folder   [esc] back") + "\n")
+		b.WriteString("  " + m.theme.helpBar.Render("[tab] autocomplete    [enter] open folder    [esc] back") + "\n")
 	} else if m.picker.browseMode {
-		b.WriteString("  " + m.theme.helpBar.Render("[↑/↓] move   [enter/→] open   [←] parent   [s] organize this folder   [esc] back") + "\n")
+		b.WriteString("  " + m.theme.helpBar.Render("[↑/↓] move    [enter/→] open    [←] parent    [s] organize here    [esc] back") + "\n")
 	} else {
-		b.WriteString("  " + m.theme.helpBar.Render("[↑/↓] move   [enter] select   [esc] back to menu") + "\n")
+		b.WriteString("  " + m.theme.helpBar.Render("[↑/↓] move    [enter] select    [esc] back") + "\n")
 	}
 	return b.String()
 }

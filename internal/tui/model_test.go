@@ -531,7 +531,7 @@ func TestLargeFolderPreflightProgressAndCollapsedOverview(t *testing.T) {
 	if strings.Contains(preflightView, "clusters") || strings.Contains(preflightView, "batch") || strings.Contains(preflightView, "fast-track") {
 		t.Fatalf("Preflight should not expose internal algorithm jargon:\n%s", preflightView)
 	}
-	if !strings.Contains(preflightView, "180 eligible") {
+	if !strings.Contains(preflightView, "180 files") {
 		t.Fatalf("expected file count in Preflight:\n%s", preflightView)
 	}
 
@@ -612,8 +612,8 @@ func TestPreflightDeepPeekAndSmartRenameToggles(t *testing.T) {
 	if m.opaqueCount != 2 {
 		t.Fatalf("expected 2 opaque files detected, got %d", m.opaqueCount)
 	}
-	if !strings.Contains(m.View(), "2 unreadable filenames") {
-		t.Fatalf("expected unreadable filenames hint in Preflight:\n%s", m.View())
+	if !strings.Contains(m.View(), "2 unreadable files") {
+		t.Fatalf("expected unreadable files hint in Preflight:\n%s", m.View())
 	}
 	if strings.Contains(strings.ToLower(m.View()), "cryptic") {
 		t.Fatalf("expected no 'cryptic' wording in Preflight:\n%s", m.View())
@@ -625,7 +625,7 @@ func TestPreflightDeepPeekAndSmartRenameToggles(t *testing.T) {
 	if !m.opts.PlanOpts.SmartRename || !m.deepPeek {
 		t.Fatalf("expected 'n' to enable SmartRename & DeepPeek, smartRename=%v deepPeek=%v", m.opts.PlanOpts.SmartRename, m.deepPeek)
 	}
-	if !strings.Contains(m.View(), "Smart Deep Peek") || !strings.Contains(m.View(), "unreadable filenames only") {
+	if !strings.Contains(m.View(), "Deep Peek") || !strings.Contains(m.View(), "Smart Rename") || !strings.Contains(m.View(), "2 unreadable") {
 		t.Fatalf("expected Deep Peek & Smart Rename ON in Preflight:\n%s", m.View())
 	}
 
@@ -932,8 +932,8 @@ func TestReviewSearchRenamedFilterRevertXNumberKeysAndBeforeDest(t *testing.T) {
 	next, _ = m.Update(m.scanCmd()())
 	m = next.(Model)
 
-	// Preflight must preview sample unreadable filename (1.pdf)
-	if !strings.Contains(m.View(), "Unreadable files") || !strings.Contains(m.View(), "1.pdf") {
+	// Preflight must preview sample unreadable filename (1.pdf) inside Smart Rename row
+	if !strings.Contains(m.View(), "Smart Rename") || !strings.Contains(m.View(), "1.pdf") {
 		t.Fatalf("expected unreadable filename sample preview in Preflight:\n%s", m.View())
 	}
 
@@ -1055,6 +1055,10 @@ func TestFolderPickerRecentsAndTabAutocomplete(t *testing.T) {
 	}
 	if !foundRecent {
 		t.Fatalf("expected recent folder %s in Folder Picker quickItems: %+v", alphaDir, m.picker.quickItems)
+	}
+	pickerView := m.viewFolderPicker()
+	if !strings.Contains(pickerView, "QUICK ACCESS") || !strings.Contains(pickerView, "RECENT") || !strings.Contains(pickerView, "AlphaProjects") {
+		t.Fatalf("expected structured QUICK ACCESS / RECENT sections in Folder Picker:\n%s", pickerView)
 	}
 
 	// Test Tab path autocompletion
